@@ -612,6 +612,9 @@ impl<'a> BinaryContext<'a> {
             "render.BannerWithInfo",
             "runtime.concatstring2",
             "runtime.concatstring3",
+            "tools.(*runningCommand).waitInBackground.func1",
+            "goutils.ToValidUTF8StringWithReplacement",
+            "handlers.truncateTaskLogOutput",
         ];
 
         let mut funcs = HashMap::with_capacity(target_suffixes.len());
@@ -678,6 +681,16 @@ impl<'a> BinaryContext<'a> {
         }
         let pc_va = self.off_to_va(call_off + 5)? as i64;
         let target_va = usize::try_from(pc_va + read_i32(self.data, call_off + 1) as i64).ok()?;
+        self.va_to_off(target_va)
+    }
+
+    /// x86_64 `JMP rel32` (`0xe9`) 목적지의 파일 오프셋
+    fn x86_jmp_target_off(&self, jmp_off: usize) -> Option<usize> {
+        if self.data.get(jmp_off) != Some(&0xe9) || jmp_off + 5 > self.data.len() {
+            return None;
+        }
+        let pc_va = self.off_to_va(jmp_off + 5)? as i64;
+        let target_va = usize::try_from(pc_va + read_i32(self.data, jmp_off + 1) as i64).ok()?;
         self.va_to_off(target_va)
     }
 
@@ -833,6 +846,10 @@ mod a64 {
     }
     pub fn movz(rd: u32, imm: u32) -> u32 {
         0xd280_0000 | ((imm & 0xffff) << 5) | rd
+    }
+    /// movz xRd, #imm16, lsl #16 (hw=1)
+    pub fn movz16(rd: u32, imm: u32) -> u32 {
+        0xd2a0_0000 | ((imm & 0xffff) << 5) | rd
     }
     pub fn movk16(rd: u32, imm: u32) -> u32 {
         0xf2a0_0000 | ((imm & 0xffff) << 5) | rd
@@ -2543,11 +2560,13 @@ fn resolve_flash_lite_tier(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String>
     resolve_tier(ctx, 2)
 }
 
-// banner / patch-info 패치가 공유하는 0xcc 패딩 공간(cave) 배치.
-// 두 패치를 따로 적용해도 겹치지 않도록 고정 오프셋을 쓴다.
+// banner / task-log-cap / patch-info 패치가 공유하는 0xcc 패딩 공간(cave) 배치.
+// 패치를 따로 적용해도 겹치지 않도록 고정 오프셋을 쓴다.
 const CAVE_MIN: usize = 1024;
 const CAVE_CHAN_OFF: usize = 0; // "patch v{ver}" (≤ 32바이트)
+const CAVE_TASK_LOG_OFF: usize = 32; // task-log-cap 트램펄린 (≤ 32바이트: x86 10~24B, ARM64 16~28B)
 const CAVE_INFO_OFF: usize = 64; // 적용 패치 정보 문자열 + 트램펄린
+const TASK_LOG_CAP_BYTES: u32 = 256 * 1024; // 0x40000 (RunCommandHandler.runTaskListeners.func7 동일)
 
 fn find_cave(ctx: &BinaryContext) -> Result<usize, String> {
     let needle = [0xccu8; CAVE_MIN];
@@ -2577,8 +2596,25 @@ fn x86_two_rsp_stores_len(b: &[u8]) -> Option<usize> {
     Some(n1 + n2)
 }
 
+/// x86_64 무조건 분기(`eb rel8` 또는 `e9 rel32`) -> `(다음 오프셋, 목적지 오프셋)`
+fn x86_jmp_target(body: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let rest = body.get(pos..)?;
+    if let &[0xeb, disp, ..] = rest {
+        let next = pos + 2;
+        let target = usize::try_from(next as isize + (disp as i8 as isize)).ok()?;
+        Some((next, target))
+    } else if rest.len() >= 5 && rest[0] == 0xe9 {
+        let next = pos + 5;
+        let target = usize::try_from(next as isize + (read_i32(body, pos + 1) as isize)).ok()?;
+        Some((next, target))
+    } else {
+        None
+    }
+}
+
 /// BannerWithInfo 채널 검사 자리와 보존할 두 스택 저장 명령의 위치·길이, 그리고 분기 끝(`fmt_off`).
-/// - 원본: `test r64, r64; je skip; mov r64, disp(%rsp); mov r64, disp(%rsp); ... cmp $6; jne fmt; cmpl "stab"`
+/// - 원본(≤1.5.27): `test r64, r64; je skip; mov r64, disp(%rsp); mov r64, disp(%rsp); ... cmp $6; jne fmt; cmpl "stab"`
+/// - 원본(1.5.28+): `test r64, r64; je skip; mov r64, disp(%rsp); mov r64, disp(%rsp); cmp $6; je stab; mov ...; jmp fmt; stab: ... cmpl "stab"`
 /// - 패치 후: `mov r64, disp(%rsp); mov r64, disp(%rsp); lea chan(%rip), %rcx; mov $len, %edx; jmp fmt; nop...`
 fn find_banner_site_x86(ctx: &BinaryContext) -> Result<X86BannerSite, String> {
     ctx.resolve_in_funcs(
@@ -2590,7 +2626,7 @@ fn find_banner_site_x86(ctx: &BinaryContext) -> Result<X86BannerSite, String> {
             let mut matches = Vec::new();
             let mut i = 0usize;
             while i + 28 <= body.len() {
-                // 1) 원본 형태 ("stable" 6글자 + "stab" 리터럴 검사 블록의 jne 목적지까지 동적 측정)
+                // 1) 원본 형태 ("stable" 6글자 + "stab" 리터럴 검사 블록의 포맷 진입점까지 동적 측정)
                 if matches!(body[i], 0x48 | 0x4d) && body[i + 1] == 0x85 && (0xc0..=0xff).contains(&body[i + 2]) {
                     let je_pos = skip_x86_nops(body, i + 3);
                     if let Some((4, je_next, _)) = x86_jcc_target(body, je_pos) {
@@ -2601,16 +2637,40 @@ fn find_banner_site_x86(ctx: &BinaryContext) -> Result<X86BannerSite, String> {
                             let mut fmt_found = None;
                             for k in after_stores..search_end {
                                 if let Some((cmp_len, 6)) = x86_cmp_imm8(&body[k..]) {
-                                    let jne_pos = skip_x86_nops(body, k + cmp_len);
-                                    if let Some((5, jne_next, fmt_rel)) = x86_jcc_target(body, jne_pos) {
-                                        if fmt_rel > jne_next
-                                            && fmt_rel <= body.len()
-                                            && fmt_rel >= i + stores_len + 17
-                                            && find_subslice(&body[jne_next..fmt_rel], b"stab").is_some()
+                                    let jcc_pos = skip_x86_nops(body, k + cmp_len);
+                                    match x86_jcc_target(body, jcc_pos) {
+                                        // ≤1.5.27: `cmp $6; jne fmt; cmpl "stab" ... fmt:`
+                                        Some((5, jne_next, fmt_rel))
+                                            if fmt_rel > jne_next
+                                                && fmt_rel <= body.len()
+                                                && fmt_rel >= i + stores_len + 17
+                                                && find_subslice(&body[jne_next..fmt_rel], b"stab").is_some() =>
                                         {
                                             fmt_found = Some(fmt_rel);
                                             break;
                                         }
+                                        // 1.5.28+: `cmp $6; je stab; mov ...; jmp fmt; stab: ... cmpl "stab" ... fmt:`
+                                        Some((4, cmp_je_next, stab_rel))
+                                            if stab_rel > cmp_je_next && stab_rel <= body.len() =>
+                                        {
+                                            for p in cmp_je_next..stab_rel {
+                                                if let Some((jmp_next, fmt_rel)) = x86_jmp_target(body, p) {
+                                                    if skip_x86_nops(body, jmp_next) == stab_rel
+                                                        && fmt_rel > stab_rel
+                                                        && fmt_rel <= body.len()
+                                                        && fmt_rel >= i + stores_len + 17
+                                                        && find_subslice(&body[stab_rel..fmt_rel], b"stab").is_some()
+                                                    {
+                                                        fmt_found = Some(fmt_rel);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if fmt_found.is_some() {
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -2778,10 +2838,11 @@ fn patch_info_cave_x86(ctx: &BinaryContext) -> Result<Option<(usize, usize)>, St
         .ok_or_else(|| "BuildHeader 가 concatstring2 도, 알아볼 수 있는 패치 정보 트램펄린도 부르지 않습니다.".into())
 }
 
-/// banner(채널 문자열) / patch-info(패치 정보 + 트램펄린) 몫
+/// banner(채널 문자열) / task-log-cap(로그 상한 트램펄린) / patch-info(패치 정보 + 트램펄린) 몫
 #[derive(Clone, Copy, PartialEq)]
 enum CavePart {
     Chan,
+    TaskLog,
     Info,
 }
 
@@ -2789,7 +2850,8 @@ impl CavePart {
     /// 고정 배치에서 동굴 기준 자기 몫
     fn range(self) -> std::ops::Range<usize> {
         match self {
-            CavePart::Chan => CAVE_CHAN_OFF..CAVE_INFO_OFF,
+            CavePart::Chan => CAVE_CHAN_OFF..CAVE_TASK_LOG_OFF,
+            CavePart::TaskLog => CAVE_TASK_LOG_OFF..CAVE_INFO_OFF,
             CavePart::Info => CAVE_INFO_OFF..CAVE_MIN,
         }
     }
@@ -2839,7 +2901,7 @@ fn pick_cave_x86(
     ctx: &BinaryContext,
     part: CavePart,
     own: Option<(usize, usize)>,
-    other: Option<(usize, usize)>,
+    others: &[Option<(usize, usize)>],
 ) -> Result<(usize, usize), String> {
     let r = part.range();
     if let Some((cave, content_end)) = own {
@@ -2850,20 +2912,38 @@ fn pick_cave_x86(
             .get(cave + r.start..cave + r.end)
             .is_some_and(|s| s.iter().all(|&b| b == 0xcc))
     };
-    match other {
-        Some((cave, _)) if free(cave) => return Ok((cave, cave + r.end)),
-        None => {
-            if let Ok(cave) = find_cave(ctx) {
-                return Ok((cave, cave + r.end));
-            }
-        }
-        Some(_) => {}
+    let some_others: Vec<(usize, usize)> = others.iter().copied().flatten().collect();
+    if let Some(&(cave, _)) = some_others.iter().find(|&&(cave, _)| free(cave)) {
+        return Ok((cave, cave + r.end));
     }
-    let other_tail = other.map(|(_, end)| end);
-    let runs: Vec<_> = code_cc_runs(ctx)?.into_iter().filter(|&(s, _)| Some(s) != other_tail).collect();
+    if some_others.is_empty() {
+        if let Ok(cave) = find_cave(ctx) {
+            return Ok((cave, cave + r.end));
+        }
+    }
+    let other_tails: Vec<usize> = some_others.iter().map(|&(_, end)| end).collect();
+    let runs: Vec<_> = code_cc_runs(ctx)?
+        .into_iter()
+        .filter(|&(s, _)| !other_tails.contains(&s))
+        .collect();
     let pick = match part {
         CavePart::Chan => runs.iter().find(|&&(s, e)| (32..256).contains(&(e - s))).copied(),
         CavePart::Info => runs.iter().filter(|&&(s, e)| e - s >= 256).max_by_key(|&&(s, e)| e - s).copied(),
+        CavePart::TaskLog => {
+            // Chan 이 첫 (32..256) 구간을 쓰므로 (32..256) 이 2개 이상이면 마지막 구간을 고른다(실제 바이너리에선
+            // Go 코드 밖 C 영역 패딩). 1개뿐이면 Chan 을 위해 남겨두고 (24..32)/(16..32) 구간을 고른다.
+            let chan_patched = others.first().copied().flatten().is_some();
+            let mid: Vec<_> = runs.iter().copied().filter(|&(s, e)| (32..256).contains(&(e - s))).collect();
+            if mid.len() >= 2 || (chan_patched && !mid.is_empty()) {
+                mid.last().copied()
+            } else {
+                runs.iter()
+                    .rev()
+                    .find(|&&(s, e)| (24..32).contains(&(e - s)))
+                    .or_else(|| runs.iter().rev().find(|&&(s, e)| (16..32).contains(&(e - s))))
+                    .copied()
+            }
+        }
     };
     pick.and_then(|(s, e)| Some((s.checked_sub(r.start)?, e)))
         .ok_or_else(|| format!("실행 파일 내 0xcc 여유 공간({CAVE_MIN}바이트, 또는 따로 쓸 구간)을 찾을 수 없습니다."))
@@ -2874,7 +2954,7 @@ fn pick_cave_x86(
 /// Linux ELF ARM64 는 실행 세그먼트 바로 뒤에 RW 세그먼트가 붙어 있어 쓸 수 있는 패딩이 없다.
 fn find_cave_a64(ctx: &BinaryContext) -> Result<usize, String> {
     if ctx.format != Format::MachO64 {
-        return Err("ARM64 banner/patch-info 패치는 macOS(Mach-O)에서만 지원됩니다 (Linux ARM64 는 여유 공간 없음).".into());
+        return Err("ARM64 banner/patch-info/task-log-cap 패치는 macOS(Mach-O)에서만 지원됩니다 (Linux ARM64 는 여유 공간 없음).".into());
     }
     let d = ctx.data;
     let ncmds = read_u32(d, 16) as usize;
@@ -2920,7 +3000,7 @@ fn a64_va(ctx: &BinaryContext, off: usize) -> Result<usize, String> {
 fn resolve_banner_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
     let cave = find_cave_a64(ctx)?;
     let chan = format!("patch v{}", env!("CARGO_PKG_VERSION")).into_bytes();
-    assert!(chan.len() <= CAVE_INFO_OFF - CAVE_CHAN_OFF);
+    assert!(chan.len() <= CAVE_TASK_LOG_OFF - CAVE_CHAN_OFF);
     let chan_off = cave + CAVE_CHAN_OFF;
     let chan_va = a64_va(ctx, chan_off)?;
 
@@ -3062,9 +3142,9 @@ fn resolve_patch_info_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> 
 fn resolve_banner(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
     match ctx.arch {
         Arch::X86_64 => {
-            // 제품명 옆 괄호 안에 표시: "Antigravity CLI 1.5.7 (patch v0.3.0)"
+            // 제품명 옆 괄호 안에 표시: "Antigravity CLI 1.5.7 (patch v0.3.1)"
             let chan = format!("patch v{}", env!("CARGO_PKG_VERSION")).into_bytes();
-            assert!(chan.len() <= CAVE_INFO_OFF - CAVE_CHAN_OFF);
+            assert!(chan.len() <= CAVE_TASK_LOG_OFF - CAVE_CHAN_OFF);
 
             // BannerWithInfo 패치: 빈 채널 대신 주입된 채널 문자열 포맷 루틴 활성화.
             // 패치된 형태도 받아 패치본을 다시 패치할 수 있게 한다 (두 저장 명령의 위치·길이와 분기 끝을 동적으로 유지).
@@ -3077,7 +3157,10 @@ fn resolve_banner(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
                 ctx,
                 CavePart::Chan,
                 own,
-                patch_info_cave_x86(ctx).ok().flatten(),
+                &[
+                    patch_info_cave_x86(ctx).ok().flatten(),
+                    task_log_cave_x86(ctx).ok().flatten(),
+                ],
             )?;
             let chan_off = cave + CAVE_CHAN_OFF;
             if chan_off + chan.len() > limit {
@@ -3211,7 +3294,10 @@ fn resolve_patch_info(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
                 ctx,
                 CavePart::Info,
                 own,
-                banner_cave_x86(ctx).ok().flatten(),
+                &[
+                    banner_cave_x86(ctx).ok().flatten(),
+                    task_log_cave_x86(ctx).ok().flatten(),
+                ],
             )?;
 
             let info = format!("\n\n{}", patch_info_text(ctx)).into_bytes();
@@ -3280,6 +3366,264 @@ fn resolve_patch_info(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
     }
 }
 
+// --- task-log-cap: 백그라운드 run_command 태스크 로그 상한(256KB) 적용 ---
+//
+// 구형 핸들러(handlers.(*RunCommandHandler).runTaskListeners.func7)는 LogProgress 직전에
+// handlers.truncateTaskLogOutput(output, 0x40000) 로 256KB 상한을 적용하지만,
+// 신형 CLI 경로(tools.(*runningCommand).waitInBackground.func1)는 매 1초마다 누적 출력 전체를
+// goutils.ToValidUTF8StringWithReplacement 로 복사·치환하고 LogProgress(..., overwrite=true) 로
+// tasks/task-<step>.log 전체를 덮어써 CPU/GC 폭주와 SSD O(N²) 쓰기 증폭을 유발한다.
+// waitInBackground.func1 의 ToValidUTF8StringWithReplacement 호출을 꼬리 분기 트램펄린으로 교체해
+// handlers.truncateTaskLogOutput(output, 256KB) 를 호출한다(심볼이 없는 미래 버전은 꼬리 256KB 슬라이스 후
+// ToValidUTF8StringWithReplacement 로 꼬리 분기하는 폴백 트램펄린을 사용한다).
+
+const X86_TASK_LOG_FALLBACK_MID: [u8; 14] = [
+    0x48, 0x39, 0xcb, // cmp %rcx, %rbx (len <= max?)
+    0x76, 0x09, // jbe +9
+    0x48, 0x29, 0xcb, // sub %rcx, %rbx (rbx = len - max)
+    0x48, 0x01, 0xd8, // add %rbx, %rax (rax = ptr + (len - max))
+    0x48, 0x89, 0xcb, // mov %rcx, %rbx (rbx = max)
+];
+
+/// x86_64 task-log-cap 트램펄린(1차 10B 또는 폴백 24B)이면 트램펄린 끝 오프셋 반환
+fn decode_x86_task_log_tramp(
+    ctx: &BinaryContext,
+    tramp: usize,
+    tovalid: usize,
+    trunc: Option<usize>,
+) -> Option<usize> {
+    let d = ctx.data;
+    if d.get(tramp) != Some(&0xb9) || tramp + 10 > d.len() {
+        return None;
+    }
+    if read_u32(d, tramp + 1) != TASK_LOG_CAP_BYTES {
+        return None;
+    }
+    if let Some(t) = trunc {
+        if ctx.x86_jmp_target_off(tramp + 5) == Some(t) {
+            return Some(tramp + 10);
+        }
+    }
+    if tramp + 24 <= d.len()
+        && d[tramp + 5..tramp + 19] == X86_TASK_LOG_FALLBACK_MID
+        && ctx.x86_jmp_target_off(tramp + 19) == Some(tovalid)
+    {
+        return Some(tramp + 24);
+    }
+    None
+}
+
+/// ARM64 task-log-cap 트램펄린(1차 16B 또는 폴백 28B)이면 트램펄린 끝 오프셋 반환
+fn decode_a64_task_log_tramp(
+    ctx: &BinaryContext,
+    tramp: usize,
+    tovalid: usize,
+    trunc: Option<usize>,
+) -> Option<usize> {
+    let d = ctx.data;
+    let mov_cap = a64::movz16(2, TASK_LOG_CAP_BYTES >> 16);
+    if tramp + 16 > d.len() || word(d, tramp) != mov_cap {
+        return None;
+    }
+    if let Some(t) = trunc {
+        if ctx.a64_adrp_add_target_off(tramp + 4) == Some((a64::X16, t)) && word(d, tramp + 12) == a64::BR_X16 {
+            return Some(tramp + 16);
+        }
+    }
+    if tramp + 28 <= d.len()
+        && word(d, tramp + 4) == 0xeb02_003f // cmp x1, x2
+        && word(d, tramp + 8) == 0x5400_0089 // b.ls +16
+        && word(d, tramp + 12) == 0xcb02_0023 // sub x3, x1, x2
+        && word(d, tramp + 16) == 0x8b03_0000 // add x0, x0, x3
+        && word(d, tramp + 20) == 0xaa02_03e1 // mov x1, x2
+        && a64::is_b(word(d, tramp + 24))
+    {
+        let pc = ctx.off_to_va(tramp + 24)?;
+        let dest = ctx.va_to_off(a64::branch26_target(word(d, tramp + 24), pc))?;
+        if dest == tovalid {
+            return Some(tramp + 28);
+        }
+    }
+    None
+}
+
+/// waitInBackground.func1 내부의 `ToValidUTF8StringWithReplacement` (또는 이미 패치된 트램펄린) 호출 위치
+fn find_task_log_call(ctx: &BinaryContext) -> Result<usize, String> {
+    let (tovalid, _) = ctx.get_func("goutils.ToValidUTF8StringWithReplacement")?;
+    let trunc = ctx.get_func("handlers.truncateTaskLogOutput").ok().map(|(s, _)| s);
+    let need_memequal =
+        !ctx.funcs.contains_key("tools.(*runningCommand).waitInBackground.func1") && ctx.pcln.is_some();
+
+    ctx.resolve_in_funcs(
+        &["tools.(*runningCommand).waitInBackground.func1"],
+        "oneharness/internal/tools/run_command.go",
+        "waitInBackground.func1 ToValidUTF8StringWithReplacement 호출",
+        |start, end| match ctx.arch {
+            Arch::X86_64 => {
+                if need_memequal
+                    && !(start..end.saturating_sub(4))
+                        .any(|p| ctx.call_target_symbol(p) == Some("runtime.memequal"))
+                {
+                    return Vec::new();
+                }
+                (start..end.saturating_sub(4))
+                    .filter(|&p| {
+                        ctx.x86_call_target_off(p).is_some_and(|dest| {
+                            dest == tovalid || decode_x86_task_log_tramp(ctx, dest, tovalid, trunc).is_some()
+                        })
+                    })
+                    .collect()
+            }
+            Arch::Arm64 => {
+                if need_memequal
+                    && !(start..end.saturating_sub(3))
+                        .step_by(4)
+                        .any(|p| ctx.call_target_symbol(p) == Some("runtime.memequal"))
+                {
+                    return Vec::new();
+                }
+                (start..end.saturating_sub(3))
+                    .step_by(4)
+                    .filter(|&p| {
+                        ctx.a64_bl_target_off(p).is_some_and(|dest| {
+                            dest == tovalid || decode_a64_task_log_tramp(ctx, dest, tovalid, trunc).is_some()
+                        })
+                    })
+                    .collect()
+            }
+        },
+    )
+}
+
+/// 이미 패치된 task-log-cap 이 쓰는 동굴 기준점과 트램펄린 끝
+fn task_log_cave_x86(ctx: &BinaryContext) -> Result<Option<(usize, usize)>, String> {
+    let call = find_task_log_call(ctx)?;
+    let (tovalid, _) = ctx.get_func("goutils.ToValidUTF8StringWithReplacement")?;
+    let trunc = ctx.get_func("handlers.truncateTaskLogOutput").ok().map(|(s, _)| s);
+    let dest = ctx.x86_call_target_off(call);
+    if dest == Some(tovalid) {
+        return Ok(None);
+    }
+    dest.and_then(|t| {
+        let end = decode_x86_task_log_tramp(ctx, t, tovalid, trunc)?;
+        Some((t.checked_sub(CAVE_TASK_LOG_OFF)?, end))
+    })
+    .map(Some)
+    .ok_or_else(|| "waitInBackground.func1 이 알아볼 수 없는 task-log-cap 트램펄린을 호출합니다.".into())
+}
+
+fn resolve_task_log_cap_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
+    let call_off = find_task_log_call(ctx)?;
+    let (tovalid, _) = ctx.get_func("goutils.ToValidUTF8StringWithReplacement")?;
+    let trunc = ctx.get_func("handlers.truncateTaskLogOutput").ok().map(|(s, _)| s);
+    let cave = find_cave_a64(ctx)?;
+
+    let tramp_off = cave + CAVE_TASK_LOG_OFF;
+    let tramp_va = a64_va(ctx, tramp_off)?;
+    let mov_cap = a64::movz16(2, TASK_LOG_CAP_BYTES >> 16);
+    let tramp = if let Some(trunc_off) = trunc {
+        let trunc_va = a64_va(ctx, trunc_off)?;
+        words(&[
+            mov_cap,
+            a64::adrp(a64::X16, tramp_va + 4, trunc_va)?,
+            a64::add_imm(a64::X16, a64::X16, trunc_va & 0xfff),
+            a64::BR_X16,
+        ])
+    } else {
+        let tovalid_va = a64_va(ctx, tovalid)?;
+        words(&[
+            mov_cap,
+            0xeb02_003f, // cmp x1, x2
+            0x5400_0089, // b.ls +16
+            0xcb02_0023, // sub x3, x1, x2
+            0x8b03_0000, // add x0, x0, x3
+            0xaa02_03e1, // mov x1, x2
+            a64::b(tramp_va + 24, tovalid_va)?,
+        ])
+    };
+    assert!(tramp.len() <= CAVE_INFO_OFF - CAVE_TASK_LOG_OFF);
+
+    Ok(vec![
+        ByteEdit { offset: tramp_off, payload: tramp },
+        ByteEdit {
+            offset: call_off,
+            payload: words(&[a64::bl(a64_va(ctx, call_off)?, tramp_va)?]),
+        },
+    ])
+}
+
+fn resolve_task_log_cap(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
+    match ctx.arch {
+        Arch::X86_64 => {
+            let call_off = find_task_log_call(ctx)?;
+            let (tovalid, _) = ctx.get_func("goutils.ToValidUTF8StringWithReplacement")?;
+            let trunc = ctx.get_func("handlers.truncateTaskLogOutput").ok().map(|(s, _)| s);
+            let own = task_log_cave_x86(ctx)?;
+            let (cave, limit) = pick_cave_x86(
+                ctx,
+                CavePart::TaskLog,
+                own,
+                &[
+                    banner_cave_x86(ctx).ok().flatten(),
+                    patch_info_cave_x86(ctx).ok().flatten(),
+                ],
+            )?;
+
+            let tramp_off = cave + CAVE_TASK_LOG_OFF;
+            let tramp_va = ctx
+                .off_to_va(tramp_off)
+                .ok_or_else(|| "트램펄린 가상주소 변환 실패".to_string())?;
+
+            // 꼬리 분기(tail jmp) 트램펄린:
+            // - 1차(handlers.truncateTaskLogOutput 존재, 10B):
+            //     mov $0x40000, %ecx; jmp truncateTaskLogOutput
+            // - 폴백(truncateTaskLogOutput 부재, 24B):
+            //     mov $0x40000, %ecx; cmp %rcx,%rbx; jbe +9; sub %rcx,%rbx; add %rbx,%rax; mov %rcx,%rbx;
+            //     jmp ToValidUTF8StringWithReplacement
+            // call 이 아니라 tail jmp 이므로 스택 프레임·리턴 주소·GC 언와인더가 waitInBackground.func1 과
+            // 완전히 동일하게 유지된다(outgoing 인자 스필 영역 0x00..0x2f 에 3워드 스필 여유 충분).
+            let mut tramp = Vec::with_capacity(24);
+            tramp.push(0xb9); // mov $TASK_LOG_CAP_BYTES, %ecx
+            tramp.extend_from_slice(&TASK_LOG_CAP_BYTES.to_le_bytes());
+            let target_off = if let Some(trunc_off) = trunc {
+                trunc_off
+            } else {
+                tramp.extend_from_slice(&X86_TASK_LOG_FALLBACK_MID);
+                tovalid
+            };
+            let target_va = ctx
+                .off_to_va(target_off)
+                .ok_or_else(|| "대상 함수 가상주소 변환 실패".to_string())?;
+            let jmp_next_va = tramp_va + tramp.len() + 5;
+            let rel_target = i32::try_from((target_va as i64) - (jmp_next_va as i64))
+                .map_err(|_| "task-log-cap 트램펄린 JMP 변위 범위 초과".to_string())?;
+            tramp.push(0xe9);
+            tramp.extend_from_slice(&rel_target.to_le_bytes());
+
+            if tramp_off + tramp.len() > limit {
+                return Err("task-log-cap 트램펄린이 0xcc 여유 공간을 초과합니다.".into());
+            }
+            if let Some((_, old_end)) = own {
+                tramp.resize(tramp.len().max(old_end.saturating_sub(tramp_off)), 0xcc);
+            }
+
+            let call_next_va = ctx
+                .off_to_va(call_off + 5)
+                .ok_or_else(|| "CALL 명령어 가상주소 변환 실패".to_string())?;
+            let rel_tramp = i32::try_from((tramp_va as i64) - (call_next_va as i64))
+                .map_err(|_| "task-log-cap CALL 변위 범위 초과".to_string())?;
+            let mut call_bytes = vec![0xe8];
+            call_bytes.extend_from_slice(&rel_tramp.to_le_bytes());
+
+            Ok(vec![
+                ByteEdit { offset: tramp_off, payload: tramp },
+                ByteEdit { offset: call_off, payload: call_bytes },
+            ])
+        }
+        Arch::Arm64 => resolve_task_log_cap_a64(ctx),
+    }
+}
+
 const PATCH_REGISTRY: &[PatchSpec] = &[
     PatchSpec {
         id: "nodrip",
@@ -3322,6 +3666,14 @@ const PATCH_REGISTRY: &[PatchSpec] = &[
         resolver: resolve_code_theme,
     },
     PatchSpec {
+        id: "task-log-cap",
+        title: "백그라운드 태스크 로그 상한 적용 (Task Log Cap)",
+        description: "백그라운드 run_command 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용",
+        symbol: "tools.(*runningCommand).waitInBackground.func1",
+        default_on: true,
+        resolver: resolve_task_log_cap,
+    },
+    PatchSpec {
         id: "compact",
         title: "자동 컴팩션 토큰 임계값 변경 (Auto-Compact Limit)",
         description: "내장 자동 컴팩션(CHECKPOINT) 발동 기준(기본 256k)을 원하는 토큰 수(기본 180k, 32k~1000k)로 변경 (기본 꺼짐)",
@@ -3356,7 +3708,7 @@ const PATCH_REGISTRY: &[PatchSpec] = &[
     PatchSpec {
         id: "banner",
         title: "제품명 옆 패치 버전 표시 (Patch Version Tag)",
-        description: "상단 'Antigravity CLI 1.5.7' 옆에 '(patch v0.3.0)' 형태로 패치 버전 표시",
+        description: "상단 'Antigravity CLI 1.5.7' 옆에 '(patch v0.3.1)' 형태로 패치 버전 표시",
         symbol: "render.BannerWithInfo",
         default_on: true,
         resolver: resolve_banner,
@@ -6055,6 +6407,68 @@ mod tests {
         assert_eq!(buf, first_round, "패치본을 다시 패치하면 결과가 같아야 함");
     }
 
+    #[test]
+    fn x86_banner_inverted_branch_1_5_28_and_repatch() {
+        // agy 1.5.28+ 형태: `cmp $6, %rdx; je stab; mov disp(%rsp), %rcx; jmp fmt; stab: mov ...; cmpl "stab" ... fmt:`
+        let mut buf = vec![0u8; 4096];
+        buf[1024..2048].fill(0xcc);
+        let (fn_start, fn_end) = (64usize, 256usize);
+        let site = fn_start + 16;
+        let stores: &[u8] = &[
+            0x48, 0x89, 0x9c, 0x24, 0xb8, 0x02, 0x00, 0x00, // mov %rbx, 0x2b8(%rsp)
+            0x48, 0x89, 0x84, 0x24, 0x30, 0x03, 0x00, 0x00, // mov %rax, 0x330(%rsp)
+        ];
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x85, 0xd2, 0x0f, 0x84, 0xa1, 0x00, 0x00, 0x00]); // test %rdx,%rdx; je skip
+        code.extend_from_slice(stores);
+        code.extend_from_slice(&[
+            0x48, 0x83, 0xfa, 0x06, // cmp $6, %rdx
+            0x74, 0x0a, // je stab (+10)
+            0x48, 0x8b, 0x8c, 0x24, 0x28, 0x03, 0x00, 0x00, // mov 0x328(%rsp), %rcx
+            0xeb, 0x18, // jmp fmt (+24)
+            0x48, 0x8b, 0x8c, 0x24, 0x28, 0x03, 0x00, 0x00, // stab: mov 0x328(%rsp), %rcx
+            0x81, 0x39, b's', b't', b'a', b'b', // cmpl "stab", (%rcx)
+            0x75, 0x08, // jne fmt
+            0x66, 0x81, 0x79, 0x04, b'l', b'e', // cmpw "le", 4(%rcx)
+            0x74, 0x69, // je skip
+        ]);
+        let site_end = site + code.len();
+        buf[site..site_end].copy_from_slice(&code);
+
+        let chan = format!("patch v{}", env!("CARGO_PKG_VERSION"));
+        let mut first_round = Vec::new();
+        for round in 0..2 {
+            let edits = {
+                let mut funcs = HashMap::new();
+                funcs.insert("render.BannerWithInfo", (fn_start, fn_end));
+                let ctx = BinaryContext {
+                    data: &buf,
+                    format: Format::Elf64,
+                    arch: Arch::X86_64,
+                    segments: Vec::new(),
+                    funcs,
+                    pcln: None,
+                    compact_tokens: DEFAULT_COMPACT_TOKENS,
+                    code_theme: DEFAULT_CODE_THEME.to_string(),
+                    tier_models: default_tier_models(),
+                    text_section: None,
+                    selected_patches: Vec::new(),
+                };
+                resolve_banner(&ctx).unwrap_or_else(|e| panic!("{round}회차 banner(1.5.28) 매칭 실패: {e}"))
+            };
+            apply(&mut buf, edits);
+            assert_eq!(&buf[site..site + 16], stores);
+            let chan_off = (site as i64 + 23 + read_i32(&buf, site + 19) as i64) as usize;
+            assert_eq!(&buf[chan_off..chan_off + chan.len()], chan.as_bytes());
+            assert_eq!(read_u32(&buf, site + 24), chan.len() as u32);
+            assert_eq!(site + 33 + read_i32(&buf, site + 29) as usize, site_end);
+            if round == 0 {
+                first_round = buf.clone();
+            }
+        }
+        assert_eq!(buf, first_round, "1.5.28 형태 패치본을 다시 패치하면 결과가 같아야 함");
+    }
+
     type Resolver = fn(&BinaryContext) -> Result<Vec<ByteEdit>, String>;
 
     /// build_patched_binary 처럼 같은 원본에서 모든 패치를 먼저 계산한 뒤 한꺼번에 쓴다.
@@ -6705,7 +7119,7 @@ mod tests {
             return;
         };
         let base = home.join(".local/share/mise/installs/agy");
-        for ver in ["1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14"] {
+        for ver in ["1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14", "1.5.23", "1.5.25", "1.5.27"] {
             let orig_path = base.join(ver).join("antigravity.orig");
             if !orig_path.exists() {
                 continue;
@@ -6747,6 +7161,7 @@ mod tests {
                     "modelutils.modelIDForTier",
                     "render.BannerWithInfo",
                     "render.BuildHeader",
+                    "tools.(*runningCommand).waitInBackground.func1",
                 ] {
                     fb_run.funcs.remove(renamed);
                 }
@@ -6754,6 +7169,13 @@ mod tests {
                 let mut all_edits = Vec::new();
                 let mut recorded = Vec::new();
                 for spec in PATCH_REGISTRY {
+                    if spec.id == "task-log-cap"
+                        && !run_ctx
+                            .funcs
+                            .contains_key("tools.(*runningCommand).waitInBackground.func1")
+                    {
+                        continue;
+                    }
                     if fallback_model.is_none() {
                         if let Some(ti) = tier_index(spec.id) {
                             // 모델 문자열 자체가 아직 없던 초기 버전은 티어 분기 사이트 매칭만 검증
@@ -6853,9 +7275,194 @@ mod tests {
         assert!(full.contains("│ pro       \x1b[0m"));
         assert!(full.contains("│ flash     \x1b[0m"));
         assert!(full.contains("│ flash_lite\x1b[0m"));
+        assert!(full.contains("task-log-cap"));
         assert!(full.contains("│ theme     \x1b[0m"));
         assert!(full.contains("compact\x1b[0m \x1b[36m180k\x1b[0m"));
         assert!(2 + full.len() + 18 >= 256);
         assert!(2 + full.len() + 32 <= CAVE_MIN - CAVE_INFO_OFF);
+    }
+
+    #[test]
+    fn x86_task_log_cap_primary_fallback_and_cave_sharing() {
+        let mut base = vec![0u8; 8192];
+        let cave = 4096usize;
+        base[cave..cave + CAVE_MIN].fill(0xcc);
+
+        // BannerWithInfo
+        let bwi = (64usize, 256usize);
+        let bsite = bwi.0 + 16;
+        base[bsite..bsite + 9].copy_from_slice(&[0x48, 0x85, 0xd2, 0x0f, 0x84, 0x00, 0x01, 0x00, 0x00]);
+        base[bsite + 9..bsite + 25].copy_from_slice(&[
+            0x48, 0x89, 0x9c, 0x24, 0xb0, 0x02, 0x00, 0x00, 0x48, 0x89, 0x84, 0x24, 0x20, 0x03, 0x00, 0x00,
+        ]);
+        base[bsite + 25..bsite + 55].fill(0xaa);
+
+        // BuildHeader
+        let bh = (256usize, 448usize);
+        let (concat2, concat3) = (512usize, 576usize);
+        let pat = bh.0 + 16;
+        base[pat..pat + 11].copy_from_slice(&[0x48, 0x89, 0xc7, 0x48, 0x89, 0xde, 0x31, 0xc0, 0x48, 0x8d, 0x1d]);
+        base[pat + 11..pat + 17].fill(0xaa);
+        let bh_call = pat + 17;
+        base[bh_call] = 0xe8;
+        base[bh_call + 1..bh_call + 5].copy_from_slice(&((concat2 as i32) - (bh_call as i32 + 5)).to_le_bytes());
+
+        // waitInBackground.func1 + ToValidUTF8StringWithReplacement + truncateTaskLogOutput
+        let wait_fn = (640usize, 896usize);
+        let (tovalid, trunc) = (1024usize, 1152usize);
+        let log_call = wait_fn.0 + 48;
+        base[log_call] = 0xe8;
+        base[log_call + 1..log_call + 5].copy_from_slice(&((tovalid as i32) - (log_call as i32 + 5)).to_le_bytes());
+
+        let funcs_primary = [
+            ("render.BannerWithInfo", bwi.0, bwi.1),
+            ("render.BuildHeader", bh.0, bh.1),
+            ("runtime.concatstring2", concat2, concat2 + 64),
+            ("runtime.concatstring3", concat3, concat3 + 64),
+            ("tools.(*runningCommand).waitInBackground.func1", wait_fn.0, wait_fn.1),
+            ("goutils.ToValidUTF8StringWithReplacement", tovalid, tovalid + 64),
+            ("handlers.truncateTaskLogOutput", trunc, trunc + 64),
+        ];
+
+        // 1) 1차 경로(truncateTaskLogOutput 존재) + banner/patch-info 동굴 공유 및 적용 순서 무관성
+        let all_three: &[Resolver] = &[resolve_banner, resolve_task_log_cap, resolve_patch_info];
+        let mut expected = base.clone();
+        apply_x86(&mut expected, &funcs_primary, all_three).expect("1차 경로 + 3종 동굴 공유");
+        let tramp = cave + CAVE_TASK_LOG_OFF;
+        assert_eq!(expected[tramp], 0xb9);
+        assert_eq!(read_u32(&expected, tramp + 1), TASK_LOG_CAP_BYTES);
+        assert_eq!(expected[tramp + 5], 0xe9);
+        assert_eq!(x86_rel32_target(&expected, tramp + 6, tramp + 10), Some(trunc));
+        assert_eq!(x86_rel32_target(&expected, log_call + 1, log_call + 5), Some(tramp));
+
+        let mut repatch = expected.clone();
+        apply_x86(&mut repatch, &funcs_primary, all_three).expect("재패치 멱등성");
+        assert_eq!(repatch, expected);
+
+        for order in [
+            [resolve_task_log_cap as Resolver, resolve_banner, resolve_patch_info],
+            [resolve_patch_info, resolve_task_log_cap, resolve_banner],
+            [resolve_banner, resolve_patch_info, resolve_task_log_cap],
+        ] {
+            let mut b = base.clone();
+            for r in order {
+                apply_x86(&mut b, &funcs_primary, &[r]).unwrap();
+                apply_x86(&mut b, &funcs_primary, &[r]).unwrap();
+            }
+            assert_eq!(b, expected, "적용 순서와 상관없이 동일한 동굴 배치가 되어야 함");
+        }
+
+        // 2) 폴백 경로(truncateTaskLogOutput 심볼 부재): 꼬리 256KB 클램프 후 ToValidUTF8 꼬리 분기
+        let funcs_fallback = &funcs_primary[..funcs_primary.len() - 1];
+        let mut fb = base.clone();
+        apply_x86(&mut fb, funcs_fallback, &[resolve_task_log_cap]).expect("폴백 경로 1회차");
+        assert_eq!(fb[tramp], 0xb9);
+        assert_eq!(read_u32(&fb, tramp + 1), TASK_LOG_CAP_BYTES);
+        assert_eq!(&fb[tramp + 5..tramp + 19], &X86_TASK_LOG_FALLBACK_MID);
+        assert_eq!(fb[tramp + 19], 0xe9);
+        assert_eq!(x86_rel32_target(&fb, tramp + 20, tramp + 24), Some(tovalid));
+        assert_eq!(x86_rel32_target(&fb, log_call + 1, log_call + 5), Some(tramp));
+
+        let fb_once = fb.clone();
+        apply_x86(&mut fb, funcs_fallback, &[resolve_task_log_cap]).expect("폴백 경로 재패치");
+        assert_eq!(fb, fb_once);
+
+        // 3) 큰 1024B 동굴 없는 분할 배치(macOS Intel / 1.5.14 형태): banner·task-log-cap·patch-info 비충돌
+        let mut split = base.clone();
+        split[cave..cave + CAVE_MIN].fill(0x00);
+        split[2048..2088].fill(0xcc); // 40B: Chan
+        split[3072..3112].fill(0xcc); // 40B: TaskLog
+        split[5120..5800].fill(0xcc); // 680B: Info
+        let mut sp_expected = split.clone();
+        apply_x86(&mut sp_expected, &funcs_primary, all_three).expect("분할 배치 동시 적용");
+        assert_eq!(x86_rel32_target(&sp_expected, log_call + 1, log_call + 5), Some(3072));
+        for order in [
+            [resolve_task_log_cap as Resolver, resolve_banner, resolve_patch_info],
+            [resolve_banner, resolve_task_log_cap, resolve_patch_info],
+        ] {
+            let mut b = split.clone();
+            for r in order {
+                apply_x86(&mut b, &funcs_primary, &[r]).unwrap();
+                apply_x86(&mut b, &funcs_primary, &[r]).unwrap();
+            }
+            assert_eq!(b, sp_expected, "분할 동굴에서도 순서 무관·멱등해야 함");
+        }
+    }
+
+    #[test]
+    fn a64_task_log_cap_primary_fallback_and_linux_err() {
+        // 최소 Mach-O 64 헤더(__TEXT 세그먼트 0..0x4000, __text 섹션 0x100..0x2000 -> 동굴 0x2000)
+        let mut base = vec![0u8; 0x4000];
+        base[0..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+        base[4..8].copy_from_slice(&0x0100000cu32.to_le_bytes()); // ARM64
+        base[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        let lc = 32usize;
+        base[lc..lc + 4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        base[lc + 4..lc + 8].copy_from_slice(&152u32.to_le_bytes()); // 72 + 80
+        base[lc + 8..lc + 15].copy_from_slice(b"__TEXT\0");
+        base[lc + 24..lc + 32].copy_from_slice(&0u64.to_le_bytes()); // vmaddr
+        base[lc + 40..lc + 48].copy_from_slice(&0u64.to_le_bytes()); // fileoff
+        base[lc + 48..lc + 56].copy_from_slice(&(0x4000u64).to_le_bytes()); // filesize
+        base[lc + 64..lc + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects = 1
+        let sect = lc + 72;
+        base[sect..sect + 7].copy_from_slice(b"__text\0");
+        base[sect + 32..sect + 40].copy_from_slice(&0x100u64.to_le_bytes()); // addr
+        base[sect + 40..sect + 48].copy_from_slice(&0x1f00u64.to_le_bytes()); // size (끝=0x2000)
+        base[sect + 48..sect + 52].copy_from_slice(&0x100u32.to_le_bytes()); // offset
+
+        let wait_fn = (0x200usize, 0x300usize);
+        let tovalid = 0x500usize;
+        let trunc = 0x1200usize;
+        let bl_off = wait_fn.0 + 0x20;
+        put_words(&mut base, bl_off, &[a64::bl(bl_off, tovalid).unwrap()]);
+
+        let funcs_primary = [
+            ("tools.(*runningCommand).waitInBackground.func1", wait_fn.0, wait_fn.1),
+            ("goutils.ToValidUTF8StringWithReplacement", tovalid, tovalid + 0x40),
+            ("handlers.truncateTaskLogOutput", trunc, trunc + 0x40),
+        ];
+        let cave = 0x2000usize;
+        let tramp = cave + CAVE_TASK_LOG_OFF;
+
+        // 1) 1차 경로(truncateTaskLogOutput 존재)
+        let mut pbuf = base.clone();
+        let edits = resolve_task_log_cap(&a64_ctx(&pbuf, &funcs_primary, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME))
+            .expect("ARM64 1차 경로 매칭");
+        apply(&mut pbuf, edits);
+        assert_eq!(a64::branch26_target(word(&pbuf, bl_off), bl_off), tramp);
+        assert_eq!(word(&pbuf, tramp), a64::movz16(2, TASK_LOG_CAP_BYTES >> 16));
+        assert_eq!(
+            a64::adrp_target(word(&pbuf, tramp + 4), tramp + 4) + a64::add_imm12(word(&pbuf, tramp + 8)),
+            trunc
+        );
+        assert_eq!(word(&pbuf, tramp + 12), a64::BR_X16);
+        let p_once = pbuf.clone();
+        let re_edits = resolve_task_log_cap(&a64_ctx(&pbuf, &funcs_primary, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME))
+            .expect("ARM64 1차 경로 재패치");
+        apply(&mut pbuf, re_edits);
+        assert_eq!(pbuf, p_once);
+
+        // 2) 폴백 경로(truncateTaskLogOutput 부재)
+        let funcs_fallback = &funcs_primary[..2];
+        let mut fbuf = base.clone();
+        let edits = resolve_task_log_cap(&a64_ctx(&fbuf, funcs_fallback, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME))
+            .expect("ARM64 폴백 경로 매칭");
+        apply(&mut fbuf, edits);
+        assert_eq!(a64::branch26_target(word(&fbuf, bl_off), bl_off), tramp);
+        assert_eq!(word(&fbuf, tramp), a64::movz16(2, TASK_LOG_CAP_BYTES >> 16));
+        assert_eq!(word(&fbuf, tramp + 4), 0xeb02_003f);
+        assert_eq!(word(&fbuf, tramp + 8), 0x5400_0089);
+        assert_eq!(a64::branch26_target(word(&fbuf, tramp + 24), tramp + 24), tovalid);
+        let f_once = fbuf.clone();
+        let re_edits = resolve_task_log_cap(&a64_ctx(&fbuf, funcs_fallback, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME))
+            .expect("ARM64 폴백 경로 재패치");
+        apply(&mut fbuf, re_edits);
+        assert_eq!(fbuf, f_once);
+
+        // 3) Linux ARM64(ELF64)는 명확한 사유와 함께 거부
+        let mut linux_ctx = a64_ctx(&base, &funcs_primary, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME);
+        linux_ctx.format = Format::Elf64;
+        let err = resolve_task_log_cap(&linux_ctx).expect_err("Linux ARM64 는 여유 공간 없어 거부되어야 함");
+        assert!(err.contains("Linux ARM64"), "{err}");
     }
 }
