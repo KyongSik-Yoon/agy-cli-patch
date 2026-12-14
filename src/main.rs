@@ -606,6 +606,7 @@ impl<'a> BinaryContext<'a> {
             "parser.ScanDelimiter",
             "extension.(*strikethroughParser).Parse",
             "utils.GetCheckpointConfig",
+            "config.applyCheckpointExperimentOverride", // 1.5.30+ 에서 override 분기가 이 헬퍼로 추출됨
             "config.applyFeatureProviderCheckpointOverrideConfig",
             "modelutils.modelIDForTier",
             "render.BuildHeader",
@@ -1905,20 +1906,41 @@ fn x86_mov_mem_0c_imm32(b: &[u8]) -> Option<(usize, usize, u32)> {
     Some((p + 7, p + 3, read_u32(rest, 3)))
 }
 
+fn x86_is_ov_skip_target(body: &[u8], target: usize) -> bool {
+    let Some(tail) = body.get(target..) else {
+        return false;
+    };
+    let Some(ld_len) = x86_rsp_load_len(tail) else {
+        return false;
+    };
+    let after = skip_x86_nops(tail, ld_len);
+    matches!(
+        tail.get(after..),
+        Some([0xc9, 0xc3, ..]) | Some([0xc3, ..]) | Some([0xeb | 0xe9, ..])
+    )
+}
+
 fn find_compact_sites(ctx: &BinaryContext) -> Result<CompactSites, String> {
     if ctx.arch == Arch::Arm64 {
         return find_compact_sites_a64(ctx);
     }
 
-    let need_checkpoint_callee =
-        !ctx.funcs.contains_key("config.applyFeatureProviderCheckpointOverrideConfig") && ctx.pcln.is_some();
+    let ov_syms = [
+        "config.applyCheckpointExperimentOverride",
+        "config.applyFeatureProviderCheckpointOverrideConfig",
+    ];
+    let named_ov_ranges: Vec<(usize, usize)> = ov_syms
+        .iter()
+        .filter_map(|&s| ctx.funcs.get(s).copied())
+        .collect();
     let (override_branch_off, is_override_patched, override_patch) = ctx.resolve_in_funcs(
-        &["config.applyFeatureProviderCheckpointOverrideConfig"],
+        &ov_syms,
         "cortex/config/experiments.go",
         "applyFeatureProviderCheckpointOverrideConfig 분기",
         |ov_start, ov_end| {
             let ov_body = &ctx.data[ov_start..ov_end];
-            if need_checkpoint_callee
+            let is_filetab_fallback = !named_ov_ranges.contains(&(ov_start, ov_end)) && ctx.pcln.is_some();
+            if is_filetab_fallback
                 && !(0..ov_body.len().saturating_sub(5)).any(|p| {
                     ctx.call_target_symbol(ov_start + p)
                         .is_some_and(|sym| sym.contains("Checkpoint"))
@@ -1937,25 +1959,65 @@ fn find_compact_sites(ctx: &BinaryContext) -> Result<CompactSites, String> {
                 }
                 let test_end = test_pos + 2;
                 let jcc = skip_x86_nops(ov_body, test_end);
-                if let Some(&0x75) = ov_body.get(jcc) {
-                    let d = ov_body.get(jcc + 1).copied().unwrap_or(0) as usize;
-                    let after = jcc + 2;
-                    let target = (after + d).min(ov_body.len());
-                    let false_blk = ov_body.get(after..target).unwrap_or(&[]);
-                    let valid = (2..=32).contains(&d)
-                        && (x86_rsp_load_len(false_blk).is_some()
-                            || false_blk.contains(&0xeb)
-                            || false_blk.contains(&0xe9));
-                    if valid {
-                        ov_matches.push((ov_start + jcc, false, vec![0x90, 0x90]));
+                match ov_body.get(jcc).copied() {
+                    // ≤1.5.28: `jne apply_override` (false fallthrough → skip) -> `nop; nop`
+                    Some(0x75) => {
+                        let d = ov_body.get(jcc + 1).copied().unwrap_or(0) as usize;
+                        let after = jcc + 2;
+                        let target = (after + d).min(ov_body.len());
+                        let false_blk = ov_body.get(after..target).unwrap_or(&[]);
+                        let valid = (2..=32).contains(&d)
+                            && (x86_rsp_load_len(false_blk).is_some()
+                                || false_blk.contains(&0xeb)
+                                || false_blk.contains(&0xe9));
+                        if valid {
+                            ov_matches.push((ov_start + jcc, false, vec![0x90, 0x90]));
+                        }
                     }
-                } else if jcc >= test_end + 2
-                    && ov_body.get(jcc - 2..jcc) == Some(&[0x90, 0x90])
-                    && ov_body.get(jcc..).is_some_and(|r| {
-                        x86_rsp_load_len(r).is_some() || matches!(r.first(), Some(0xeb | 0xe9))
-                    })
-                {
-                    ov_matches.push((ov_start + jcc - 2, true, vec![0x90, 0x90]));
+                    // 1.5.30+: `je skip_return` (74 d) -> `jmp skip_return` (eb d)
+                    Some(op @ (0x74 | 0xeb)) => {
+                        let d = ov_body.get(jcc + 1).copied().unwrap_or(0) as i8;
+                        if (16..=127).contains(&d) {
+                            let target = jcc + 2 + d as usize;
+                            if x86_is_ov_skip_target(ov_body, target) {
+                                ov_matches.push((ov_start + jcc, op == 0xeb, vec![0xeb, d as u8]));
+                            }
+                        }
+                    }
+                    // 1.5.30+ rel32 변형: `je rel32` (0f 84 ...) -> `jmp rel32; nop` (e9 ... 90)
+                    Some(0x0f) if ov_body.get(jcc + 1) == Some(&0x84) && jcc + 6 <= ov_body.len() => {
+                        let rel = read_i32(ov_body, jcc + 2);
+                        if (16..=512).contains(&rel) {
+                            let target = jcc + 6 + rel as usize;
+                            if x86_is_ov_skip_target(ov_body, target) {
+                                let mut patch = vec![0xe9];
+                                patch.extend_from_slice(&(rel + 1).to_le_bytes());
+                                patch.push(0x90);
+                                ov_matches.push((ov_start + jcc, false, patch));
+                            }
+                        }
+                    }
+                    Some(0xe9) if jcc + 6 <= ov_body.len() && ov_body[jcc + 5] == 0x90 => {
+                        let rel = read_i32(ov_body, jcc + 1);
+                        if (17..=513).contains(&rel) {
+                            let target = jcc + 5 + rel as usize;
+                            if x86_is_ov_skip_target(ov_body, target) {
+                                let mut patch = vec![0xe9];
+                                patch.extend_from_slice(&rel.to_le_bytes());
+                                patch.push(0x90);
+                                ov_matches.push((ov_start + jcc, true, patch));
+                            }
+                        }
+                    }
+                    _ if jcc >= test_end + 2
+                        && ov_body.get(jcc - 2..jcc) == Some(&[0x90, 0x90])
+                        && ov_body.get(jcc..).is_some_and(|r| {
+                            x86_rsp_load_len(r).is_some() || matches!(r.first(), Some(0xeb | 0xe9))
+                        }) =>
+                    {
+                        ov_matches.push((ov_start + jcc - 2, true, vec![0x90, 0x90]));
+                    }
+                    _ => {}
                 }
             }
             ov_matches.dedup();
@@ -2038,17 +2100,38 @@ fn a64_is_ov_branch(w: u32) -> bool {
         || ((w & 0xff00_001f) == 0x3500_0000 && (2..=8).contains(&((w >> 5) & 0x7ffff)))
 }
 
+/// ARM64 1.5.30+ 반전 분기: `tbz w0, #0, +disp` / `cbz w0, +disp` (forward 4..=128워드) -> 목적지 오프셋
+fn a64_ov_skip_branch_target(w: u32, off: usize) -> Option<usize> {
+    let imm_words = if (w & 0xfff8_001f) == 0x3600_0000 {
+        let raw = ((w >> 5) & 0x3fff) as i32;
+        (raw << 18) >> 18
+    } else if (w & 0xff00_001f) == 0x3400_0000 {
+        let raw = ((w >> 5) & 0x7ffff) as i32;
+        (raw << 13) >> 13
+    } else {
+        return None;
+    };
+    (4..=128).contains(&imm_words).then(|| off + (imm_words as usize) * 4)
+}
+
 fn find_compact_sites_a64(ctx: &BinaryContext) -> Result<CompactSites, String> {
     let d = ctx.data;
 
-    let need_checkpoint_callee =
-        !ctx.funcs.contains_key("config.applyFeatureProviderCheckpointOverrideConfig") && ctx.pcln.is_some();
-    let (override_branch_off, is_override_patched) = ctx.resolve_in_funcs(
-        &["config.applyFeatureProviderCheckpointOverrideConfig"],
+    let ov_syms = [
+        "config.applyCheckpointExperimentOverride",
+        "config.applyFeatureProviderCheckpointOverrideConfig",
+    ];
+    let named_ov_ranges: Vec<(usize, usize)> = ov_syms
+        .iter()
+        .filter_map(|&s| ctx.funcs.get(s).copied())
+        .collect();
+    let (override_branch_off, is_override_patched, override_patch) = ctx.resolve_in_funcs(
+        &ov_syms,
         "cortex/config/experiments.go",
         "applyFeatureProviderCheckpointOverrideConfig ARM64 분기",
         |ov_start, ov_end| {
-            if need_checkpoint_callee
+            let is_filetab_fallback = !named_ov_ranges.contains(&(ov_start, ov_end)) && ctx.pcln.is_some();
+            if is_filetab_fallback
                 && !(ov_start..ov_end.saturating_sub(4)).step_by(4).any(|p| {
                     ctx.call_target_symbol(p)
                         .is_some_and(|sym| sym.contains("Checkpoint"))
@@ -2060,11 +2143,26 @@ fn find_compact_sites_a64(ctx: &BinaryContext) -> Result<CompactSites, String> {
             let mut off = ov_start;
             while off + 16 <= ov_end {
                 let (w0, w1) = (word(d, off), word(d, off + 4));
-                if w0 & 0xffff_fc1f == 0xd63f_0000 && (a64_is_ov_branch(w1) || w1 == a64::NOP) {
-                    let scan_end = (off + 28).min(ov_end);
-                    let has_b = ((off + 8)..scan_end).step_by(4).any(|p| a64::is_b(word(d, p)));
-                    if has_b {
-                        ov_matches.push((off + 4, w1 == a64::NOP));
+                if w0 & 0xffff_fc1f == 0xd63f_0000 {
+                    // ≤1.5.28: `tbnz/cbnz w0, +2..8워드` -> `NOP`
+                    if a64_is_ov_branch(w1) || w1 == a64::NOP {
+                        let scan_end = (off + 28).min(ov_end);
+                        let has_b = ((off + 8)..scan_end).step_by(4).any(|p| a64::is_b(word(d, p)));
+                        if has_b {
+                            ov_matches.push((off + 4, w1 == a64::NOP, words(&[a64::NOP])));
+                        }
+                    } else if let Some(target) = a64_ov_skip_branch_target(w1, off + 4) {
+                        // 1.5.30+: `tbz/cbz w0, skip_return` -> `b skip_return`
+                        if target < ov_end {
+                            if let Ok(b_insn) = a64::b(off + 4, target) {
+                                ov_matches.push((off + 4, false, words(&[b_insn])));
+                            }
+                        }
+                    } else if a64::is_b(w1) {
+                        let target = a64::branch26_target(w1, off + 4);
+                        if target >= off + 20 && target < ov_end {
+                            ov_matches.push((off + 4, true, words(&[w1])));
+                        }
                     }
                 }
                 off += 4;
@@ -2122,7 +2220,7 @@ fn find_compact_sites_a64(ctx: &BinaryContext) -> Result<CompactSites, String> {
 
     Ok(CompactSites {
         override_branch_off,
-        override_patch: words(&[a64::NOP]),
+        override_patch,
         is_override_patched,
         slots: [
             CompactSlot::A64Pair { off: slot1_off, reg: limit_reg },
@@ -2886,16 +2984,149 @@ fn code_cc_runs(ctx: &BinaryContext) -> Result<Vec<(usize, usize)>, String> {
     Ok(runs)
 }
 
-/// x86_64 banner / patch-info 가 쓸 자리를 고른다. 반환: (동굴 기준점, 자기 몫을 쓸 수 있는 끝)
-/// 1. 자기 패치가 이미 쓴 자리(`own` = 동굴, 그때 쓴 내용의 끝): 그 뒤로 이어지는 0xcc 까지, 고정 배치 몫을 넘지 않게.
-/// 2. 다른 패치가 쓴 동굴(`other` = 동굴, 그 패치 내용의 끝)에 자기 몫이 0xcc 로 비어 있으면 그 동굴 (고정 배치).
+/// ELF64 x86_64 `.text` 가 속한 실행 `PT_LOAD`(R-X) 세그먼트 안의 비점유 갭 `[시작, 끝)` 목록.
+/// ELF 헤더·프로그램 헤더·섹션 헤더 및 `PT_LOAD`/`PT_GNU_STACK` 외 프로그램 헤더가 차지하지 않는
+/// 순수 정렬·`patchelf` 패딩 구간만 돌려주며, 앞 경계 심볼(`__stop_*` 등) 보호를 위해 16바이트 여유 후
+/// 16바이트 정렬한다. 섹션/프로그램 헤더로 위치를 정하므로 패치 후에도 같은 자리를 돌려준다.
+fn elf_exec_gaps(ctx: &BinaryContext) -> Vec<(usize, usize)> {
+    if ctx.format != Format::Elf64 || ctx.arch != Arch::X86_64 {
+        return Vec::new();
+    }
+    let Some((text_off, text_end)) = ctx.text_section else {
+        return Vec::new();
+    };
+    let d = ctx.data;
+    if d.len() < 64 || &d[..4] != b"\x7fELF" {
+        return Vec::new();
+    }
+    let e_phoff = read_u64(d, 0x20) as usize;
+    let e_shoff = read_u64(d, 0x28) as usize;
+    let e_phentsize = read_u16(d, 0x36) as usize;
+    let e_phnum = read_u16(d, 0x38) as usize;
+    let e_shentsize = read_u16(d, 0x3a) as usize;
+    let e_shnum = read_u16(d, 0x3c) as usize;
+    if e_phoff == 0 || e_phentsize < 56 || e_phoff.saturating_add(e_phnum.saturating_mul(e_phentsize)) > d.len() {
+        return Vec::new();
+    }
+    if e_shoff == 0 || e_shentsize < 64 || e_shoff.saturating_add(e_shnum.saturating_mul(e_shentsize)) > d.len() {
+        return Vec::new();
+    }
+
+    // `.text` 를 포함하는 R-X PT_LOAD 세그먼트 찾기 (같은 세그먼트 안이어야 rel32 오프셋 차 == VA 차)
+    let mut exec_seg = None;
+    for i in 0..e_phnum {
+        let base = e_phoff + i * e_phentsize;
+        let p_type = read_u32(d, base);
+        let p_flags = read_u32(d, base + 4);
+        let p_offset = read_u64(d, base + 8) as usize;
+        let p_filesz = read_u64(d, base + 32) as usize;
+        let p_end = p_offset.saturating_add(p_filesz).min(d.len());
+        if p_type == 1 && (p_flags & 5) == 5 && p_offset <= text_off && text_end <= p_end {
+            exec_seg = Some((p_offset, p_end));
+            break;
+        }
+    }
+    let Some((seg_off, seg_end)) = exec_seg else {
+        return Vec::new();
+    };
+    if seg_end.saturating_sub(seg_off) > i32::MAX as usize {
+        return Vec::new();
+    }
+
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    let mut push_occ = |lo: usize, hi: usize| {
+        let lo = lo.max(seg_off);
+        let hi = hi.min(seg_end);
+        if lo < hi {
+            occupied.push((lo, hi));
+        }
+    };
+    if seg_off == 0 {
+        push_occ(0, 64);
+    }
+    push_occ(e_phoff, e_phoff + e_phnum * e_phentsize);
+    push_occ(e_shoff, e_shoff + e_shnum * e_shentsize);
+    for i in 0..e_phnum {
+        let base = e_phoff + i * e_phentsize;
+        let p_type = read_u32(d, base);
+        let p_offset = read_u64(d, base + 8) as usize;
+        let p_filesz = read_u64(d, base + 32) as usize;
+        // PT_LOAD(1), PT_GNU_STACK(0x6474e551) 는 컨테이너/스택 속성이므로 제외
+        if p_type != 1 && p_type != 0x6474_e551 && p_filesz > 0 {
+            push_occ(p_offset, p_offset.saturating_add(p_filesz));
+        }
+    }
+    for i in 0..e_shnum {
+        let base = e_shoff + i * e_shentsize;
+        let sh_type = read_u32(d, base + 4);
+        let sh_offset = read_u64(d, base + 24) as usize;
+        let sh_size = read_u64(d, base + 32) as usize;
+        // SHT_NOBITS(8) 는 파일 공간을 차지하지 않음
+        if sh_type != 8 && sh_size > 0 {
+            push_occ(sh_offset, sh_offset.saturating_add(sh_size));
+        }
+    }
+
+    occupied.sort_unstable();
+    let mut gaps = Vec::new();
+    let mut cursor = seg_off;
+    for (lo, hi) in occupied {
+        if lo > cursor {
+            let start = (cursor + 16 + 15) & !15;
+            if start >= CAVE_INFO_OFF && lo >= start.saturating_add(CAVE_MIN) {
+                gaps.push((start, lo));
+            }
+        }
+        cursor = cursor.max(hi);
+    }
+    if seg_end > cursor {
+        let start = (cursor + 16 + 15) & !15;
+        if start >= CAVE_INFO_OFF && seg_end >= start.saturating_add(CAVE_MIN) {
+            gaps.push((start, seg_end));
+        }
+    }
+    gaps
+}
+
+/// 슬라이스가 단일 패딩 바이트(링커 정렬 0x00 / 코드 패딩 0xcc·0x90 / patchelf 공백 0x58)로만 채워져 있으면 그 바이트 반환.
+fn is_uniform_gap_pad(slice: &[u8]) -> Option<u8> {
+    let &first = slice.first()?;
+    if matches!(first, 0x00 | 0xcc | 0x90 | 0x58) && slice.iter().all(|&b| b == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// 아직 사용되지 않은 ELF64 실행 세그먼트 갭 동굴 선택.
+/// 링커 정렬 갭(0x00/0xcc/0x90, 예: `google_malloc -> .text`)을 우선하고,
+/// 4KB 정렬 운으로 작으면 `patchelf` 공백(0x58, 예: `PHDR -> .gnu.version` ~21KB)을 고른다.
+fn find_elf_exec_gap_cave(ctx: &BinaryContext, gaps: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let mut primary: Option<(usize, usize)> = None;
+    let mut patchelf: Option<(usize, usize)> = None;
+    for &(s, e) in gaps {
+        let Some(pad) = ctx.data.get(s..s + CAVE_MIN).and_then(is_uniform_gap_pad) else {
+            continue;
+        };
+        let slot = if pad == 0x58 { &mut patchelf } else { &mut primary };
+        if slot.is_none_or(|(ps, pe)| e - s > pe - ps) {
+            *slot = Some((s, e));
+        }
+    }
+    primary.or(patchelf)
+}
+
+/// x86_64 banner / task-log-cap / patch-info 가 쓸 자리를 고른다. 반환: (동굴 기준점, 자기 몫을 쓸 수 있는 끝)
+/// 1. 자기 패치가 이미 쓴 자리(`own` = 동굴, 그때 쓴 내용의 끝): ELF 갭 동굴이면 자기 몫 끝까지, 아니면 이어지는 0xcc 까지.
+/// 2. 다른 패치가 쓴 동굴(`other` = 동굴, 그 패치 내용의 끝)에 자기 몫이 비어 있으면 그 동굴 (고정 배치).
 ///    패치마다 새 동굴을 찾으면 0xcc 패딩이 한 곳뿐인 버전(1.5.9·1.5.10·1.5.12)에서 재패치가 실패한다.
-/// 3. 새 1024바이트 0xcc 동굴 (고정 배치: 채널 +0, 패치 정보 +64).
+/// 3. 새 1024바이트 통합 동굴 (0xcc 동굴 우선, 없으면 ELF64 실행 세그먼트 갭 동굴: 채널 +0, 로그 상한 +32, 패치 정보 +64).
 /// 4. 그런 동굴이 없으면(1.5.14 linux_x64) 대체 배치: 함수 사이 0xcc 구간을 따로 쓴다.
 ///    채널은 32~255바이트 구간 중 첫째, 패치 정보는 256바이트 이상 중 가장 긴 것 — 크기대가 달라 서로의 구간을
 ///    고르지 않고, 원본 바이트만 보고 각자 골라도 겹치지 않는다. 다른 패치 내용 바로 뒤에 남은 0xcc 꼬리는
 ///    고르지 않아 적용 순서와 상관없이 같은 자리가 되고 그 패치의 재패치 여유도 줄지 않는다.
 ///    배치가 다른 옛 패치본을 만나도 0xcc 만 쓴다.
+/// 5. 구버전 분할 패치본에 새 패치를 추가할 때 0xcc 구간이 모자라면(agy 1.5.30 등) 비어 있는 ELF 갭 동굴로 폴백한다.
 ///    동굴 기준점은 자기 문자열 위치에서 고정 배치 오프셋을 뺀 값이라 재패치 때 같은 식으로 되찾는다.
 fn pick_cave_x86(
     ctx: &BinaryContext,
@@ -2904,13 +3135,19 @@ fn pick_cave_x86(
     others: &[Option<(usize, usize)>],
 ) -> Result<(usize, usize), String> {
     let r = part.range();
+    let elf_gaps = elf_exec_gaps(ctx);
+    let is_elf_gap = |cave: usize| elf_gaps.iter().any(|&(s, e)| s == cave && cave + CAVE_MIN <= e);
+
     if let Some((cave, content_end)) = own {
+        if is_elf_gap(cave) {
+            return Ok((cave, cave + r.end));
+        }
         return Ok((cave, (cave + r.end).min(cc_run_end(ctx.data, content_end).max(content_end))));
     }
     let free = |cave: usize| {
-        ctx.data
-            .get(cave + r.start..cave + r.end)
-            .is_some_and(|s| s.iter().all(|&b| b == 0xcc))
+        ctx.data.get(cave + r.start..cave + r.end).is_some_and(|s| {
+            s.iter().all(|&b| b == 0xcc) || (is_elf_gap(cave) && is_uniform_gap_pad(s).is_some())
+        })
     };
     let some_others: Vec<(usize, usize)> = others.iter().copied().flatten().collect();
     if let Some(&(cave, _)) = some_others.iter().find(|&&(cave, _)| free(cave)) {
@@ -2918,6 +3155,9 @@ fn pick_cave_x86(
     }
     if some_others.is_empty() {
         if let Ok(cave) = find_cave(ctx) {
+            return Ok((cave, cave + r.end));
+        }
+        if let Some((cave, _)) = find_elf_exec_gap_cave(ctx, &elf_gaps) {
             return Ok((cave, cave + r.end));
         }
     }
@@ -2945,8 +3185,17 @@ fn pick_cave_x86(
             }
         }
     };
-    pick.and_then(|(s, e)| Some((s.checked_sub(r.start)?, e)))
-        .ok_or_else(|| format!("실행 파일 내 0xcc 여유 공간({CAVE_MIN}바이트, 또는 따로 쓸 구간)을 찾을 수 없습니다."))
+    if let Some((s, e)) = pick {
+        if let Some(cave) = s.checked_sub(r.start) {
+            return Ok((cave, e));
+        }
+    }
+    if let Some((cave, _)) = find_elf_exec_gap_cave(ctx, &elf_gaps) {
+        return Ok((cave, cave + r.end));
+    }
+    Err(format!(
+        "실행 파일 내 여유 공간({CAVE_MIN}바이트 0xcc/실행 세그먼트 갭, 또는 따로 쓸 0xcc 구간)을 찾을 수 없습니다."
+    ))
 }
 
 /// Mach-O ARM64: `__TEXT` 세그먼트(r-x) 안, 마지막 섹션 뒤의 페이지 정렬 패딩을 동굴로 쓴다.
@@ -3142,7 +3391,7 @@ fn resolve_patch_info_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> 
 fn resolve_banner(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
     match ctx.arch {
         Arch::X86_64 => {
-            // 제품명 옆 괄호 안에 표시: "Antigravity CLI 1.5.7 (patch v0.3.1)"
+            // 제품명 옆 괄호 안에 표시: "Antigravity CLI 1.5.7 (patch v0.3.2)"
             let chan = format!("patch v{}", env!("CARGO_PKG_VERSION")).into_bytes();
             assert!(chan.len() <= CAVE_TASK_LOG_OFF - CAVE_CHAN_OFF);
 
@@ -3708,7 +3957,7 @@ const PATCH_REGISTRY: &[PatchSpec] = &[
     PatchSpec {
         id: "banner",
         title: "제품명 옆 패치 버전 표시 (Patch Version Tag)",
-        description: "상단 'Antigravity CLI 1.5.7' 옆에 '(patch v0.3.1)' 형태로 패치 버전 표시",
+        description: concat!("상단 'Antigravity CLI 1.5.7' 옆에 '(patch v", env!("CARGO_PKG_VERSION"), ")' 형태로 패치 버전 표시"),
         symbol: "render.BannerWithInfo",
         default_on: true,
         resolver: resolve_banner,
@@ -7119,7 +7368,7 @@ mod tests {
             return;
         };
         let base = home.join(".local/share/mise/installs/agy");
-        for ver in ["1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14", "1.5.23", "1.5.25", "1.5.27"] {
+        for ver in ["1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14", "1.5.23", "1.5.25", "1.5.27", "1.5.28", "1.5.30"] {
             let orig_path = base.join(ver).join("antigravity.orig");
             if !orig_path.exists() {
                 continue;
@@ -7156,6 +7405,7 @@ mod tests {
                     "extension.(*strikethroughParser).Parse",
                     "render.glamourStyleForScheme",
                     "render.glamourStyle",
+                    "config.applyCheckpointExperimentOverride",
                     "config.applyFeatureProviderCheckpointOverrideConfig",
                     "utils.GetCheckpointConfig",
                     "modelutils.modelIDForTier",
@@ -7464,5 +7714,265 @@ mod tests {
         linux_ctx.format = Format::Elf64;
         let err = resolve_task_log_cap(&linux_ctx).expect_err("Linux ARM64 는 여유 공간 없어 거부되어야 함");
         assert!(err.contains("Linux ARM64"), "{err}");
+    }
+
+    #[test]
+    fn x86_elf_exec_gap_cave_fallback_1_5_30_and_patchelf_gap() {
+        // agy 1.5.30 처럼 .text 내 큰 0xcc 동굴이 없는 최소 ELF64 x86_64 바이너리:
+        // - PHDR(0x40..0x78) ~ .gnu.version(0x1000): 0x58 patchelf 패딩 갭 (~4KB)
+        // - google_malloc(0x1100..0x1200) ~ .text(0x2000..0x4000): 0x00 링커 정렬 갭 (3584B)
+        // - .shdr 는 파일 끝 0x4000.. (PT_LOAD 0..0x4000 바깥)
+        let build_elf = |gm_end: usize, pad_head: u8, pad_gm: u8| -> Vec<u8> {
+            let text_off = 0x2000usize;
+            let text_size = 0x2000usize;
+            let shoff = 0x4000usize;
+            let shnum = 4usize; // NULL, .gnu.version, google_malloc, .text
+            let mut buf = vec![0u8; shoff + shnum * 64];
+
+            // ELF64 헤더
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2; // ELFCLASS64
+            buf[5] = 1; // ELFDATA2LSB
+            buf[0x12..0x14].copy_from_slice(&0x3eu16.to_le_bytes()); // EM_X86_64
+            buf[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            buf[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+            buf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            buf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            buf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+            buf[0x3c..0x3e].copy_from_slice(&(shnum as u16).to_le_bytes()); // e_shnum
+
+            // PT_LOAD (R-X, 0..0x4000)
+            let ph = 64usize;
+            buf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            buf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+            buf[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+            buf[ph + 16..ph + 24].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
+            buf[ph + 32..ph + 40].copy_from_slice(&0x4000u64.to_le_bytes()); // p_filesz
+            buf[ph + 40..ph + 48].copy_from_slice(&0x4000u64.to_le_bytes()); // p_memsz
+
+            // 섹션 헤더 1: .gnu.version (0x1000..0x1100)
+            // 섹션 헤더 2: google_malloc (0x1100..gm_end)
+            // 섹션 헤더 3: .text (0x2000..0x4000)
+            let write_sh = |b: &mut [u8], idx: usize, off: usize, sz: usize| {
+                let s = shoff + idx * 64;
+                b[s + 4..s + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+                b[s + 24..s + 32].copy_from_slice(&(off as u64).to_le_bytes());
+                b[s + 32..s + 40].copy_from_slice(&(sz as u64).to_le_bytes());
+            };
+            write_sh(&mut buf, 1, 0x1000, 0x100);
+            write_sh(&mut buf, 2, 0x1100, gm_end - 0x1100);
+            write_sh(&mut buf, 3, text_off, text_size);
+
+            // 갭 채우기
+            buf[64 + 56..0x1000].fill(pad_head);
+            buf[gm_end..text_off].fill(pad_gm);
+
+            // .text 내부 패치 타깃(BannerWithInfo, BuildHeader, waitInBackground.func1, concat2/3, tovalid/trunc)
+            let bwi = (0x2100usize, 0x2200usize);
+            let bsite = bwi.0 + 16;
+            buf[bsite..bsite + 9].copy_from_slice(&[0x48, 0x85, 0xd2, 0x0f, 0x84, 0x00, 0x01, 0x00, 0x00]);
+            buf[bsite + 9..bsite + 25].copy_from_slice(&[
+                0x48, 0x89, 0x9c, 0x24, 0xb0, 0x02, 0x00, 0x00, 0x48, 0x89, 0x84, 0x24, 0x20, 0x03, 0x00, 0x00,
+            ]);
+            buf[bsite + 25..bsite + 55].fill(0xaa);
+
+            let bh = (0x2200usize, 0x2300usize);
+            let concat2 = 0x2400usize;
+            let pat = bh.0 + 16;
+            buf[pat..pat + 11].copy_from_slice(&[0x48, 0x89, 0xc7, 0x48, 0x89, 0xde, 0x31, 0xc0, 0x48, 0x8d, 0x1d]);
+            buf[pat + 11..pat + 17].fill(0xaa);
+            let bh_call = pat + 17;
+            buf[bh_call] = 0xe8;
+            buf[bh_call + 1..bh_call + 5].copy_from_slice(&((concat2 as i32) - (bh_call as i32 + 5)).to_le_bytes());
+
+            let wait_fn = (0x2500usize, 0x2600usize);
+            let tovalid = 0x2700usize;
+            let log_call = wait_fn.0 + 32;
+            buf[log_call] = 0xe8;
+            buf[log_call + 1..log_call + 5].copy_from_slice(&((tovalid as i32) - (log_call as i32 + 5)).to_le_bytes());
+            buf
+        };
+
+        let funcs = [
+            ("render.BannerWithInfo", 0x2100usize, 0x2200usize),
+            ("render.BuildHeader", 0x2200usize, 0x2300usize),
+            ("runtime.concatstring2", 0x2400usize, 0x2440usize),
+            ("runtime.concatstring3", 0x2480usize, 0x24c0usize),
+            ("tools.(*runningCommand).waitInBackground.func1", 0x2500usize, 0x2600usize),
+            ("goutils.ToValidUTF8StringWithReplacement", 0x2700usize, 0x2740usize),
+            ("handlers.truncateTaskLogOutput", 0x2780usize, 0x27c0usize),
+        ];
+        let run_elf = |buf: &mut Vec<u8>, resolvers: &[Resolver], selected: &[&'static str]| -> Result<(), String> {
+            for &r in resolvers {
+                let ctx = BinaryContext {
+                    data: buf,
+                    format: Format::Elf64,
+                    arch: Arch::X86_64,
+                    segments: vec![(0, 0, 0x4000)],
+                    funcs: funcs.iter().map(|&(n, s, e)| (n, (s, e))).collect(),
+                    pcln: None,
+                    compact_tokens: DEFAULT_COMPACT_TOKENS,
+                    code_theme: DEFAULT_CODE_THEME.to_string(),
+                    tier_models: default_tier_models(),
+                    text_section: Some((0x2000, 0x4000)),
+                    selected_patches: selected.to_vec(),
+                };
+                let edits = r(&ctx)?;
+                apply(buf, edits);
+            }
+            Ok(())
+        };
+
+        let all_three: &[Resolver] = &[resolve_banner, resolve_task_log_cap, resolve_patch_info];
+
+        // 1) google_malloc -> .text 0x00 링커 정렬 갭(0x1210..) 우선 선택 + 순서 무관 + 멱등 + 길이 확장 재패치
+        let base = build_elf(0x1200, 0x58, 0x00);
+        let gm_cave = 0x1210usize;
+        let mut expected = base.clone();
+        run_elf(&mut expected, all_three, &["nodrip", "banner", "patch-info"]).unwrap();
+        assert!(expected[gm_cave + CAVE_CHAN_OFF..].starts_with(b"patch v"));
+        assert_eq!(expected[gm_cave + CAVE_TASK_LOG_OFF], 0xb9);
+        assert!(expected[gm_cave + CAVE_INFO_OFF..].starts_with(b"\n\n"));
+
+        for order in [
+            [resolve_patch_info as Resolver, resolve_banner, resolve_task_log_cap],
+            [resolve_task_log_cap, resolve_patch_info, resolve_banner],
+        ] {
+            let mut b = base.clone();
+            for r in order {
+                run_elf(&mut b, &[r], &["nodrip", "banner", "patch-info"]).unwrap();
+                run_elf(&mut b, &[r], &["nodrip", "banner", "patch-info"]).unwrap();
+            }
+            assert_eq!(b, expected, "ELF 갭 동굴도 적용 순서와 무관하게 동일해야 함");
+        }
+
+        // 문자열이 길어졌을 때도 같은 ELF 갭 동굴에서 재패치 성공해야 한다
+        let mut grown = expected.clone();
+        run_elf(
+            &mut grown,
+            all_three,
+            &["nodrip", "batch", "cjk-bold", "tilde-strike", "code-theme", "compact", "pro-tier", "flash-tier", "flash-lite-tier", "banner", "patch-info"],
+        )
+        .expect("ELF 갭 동굴에서 더 긴 patch-info 로 재패치 성공");
+        assert!(grown[gm_cave + CAVE_INFO_OFF..].starts_with(b"\n\n"));
+
+        // 2) google_malloc -> .text 갭이 < 1024B 면 PHDR 뒤 0x58 patchelf 갭(0x90..)으로 자동 폴백
+        let narrow = build_elf(0x1d00, 0x58, 0x00); // 0x1d00..0x2000 = 768B (< 1024B)
+        let head_cave = 0x90usize; // ((64 + 56) + 16 + 15) & !15 = 0x90
+        let mut fb = narrow.clone();
+        run_elf(&mut fb, all_three, &["nodrip", "banner", "patch-info"]).unwrap();
+        assert!(fb[head_cave + CAVE_CHAN_OFF..].starts_with(b"patch v"));
+        assert_eq!(fb[head_cave + CAVE_TASK_LOG_OFF], 0xb9);
+        assert!(fb[head_cave + CAVE_INFO_OFF..].starts_with(b"\n\n"));
+        let fb_once = fb.clone();
+        run_elf(&mut fb, all_three, &["nodrip", "banner", "patch-info"]).unwrap();
+        assert_eq!(fb, fb_once, "patchelf 0x58 갭 재패치 멱등성");
+
+        // 3) 패딩이 아닌 임의 바이트(0xaa)가 든 갭은 건드리지 않는다
+        let dirty = build_elf(0x1200, 0xaa, 0xaa);
+        assert!(run_elf(&mut dirty.clone(), &[resolve_patch_info], &["patch-info"]).is_err());
+
+        // 4) 이미 .text 작은 0xcc 구간에 banner/task-log-cap 이 들어간 구버전 패치본에서도
+        //    patch-info 추가 시 ELF 갭 동굴 폴백으로 성공하고 재패치 멱등성을 유지한다
+        let mut legacy = build_elf(0x1200, 0x58, 0x00);
+        legacy[0x2900..0x2940].fill(0xcc); // 64B (Chan)
+        legacy[0x2a00..0x2a40].fill(0xcc); // 64B (TaskLog)
+        // 구버전 시뮬레이션: 0x00 갭이 아직 없었다고 가정해 .text 0xcc 분할 자리로 강제 패치
+        legacy[0x1200..0x2000].fill(0xaa);
+        legacy[64 + 56..0x1000].fill(0xaa);
+        run_elf(&mut legacy, &[resolve_banner, resolve_task_log_cap], &["banner", "task-log-cap"]).unwrap();
+        // 이제 ELF 0x00 갭 복원 후 patch-info 추가
+        legacy[0x1200..0x2000].fill(0x00);
+        run_elf(&mut legacy, all_three, &["banner", "task-log-cap", "patch-info"]).expect("구버전 분할 패치본 + patch-info 추가");
+        assert!(legacy[gm_cave + CAVE_INFO_OFF..].starts_with(b"\n\n"));
+        let legacy_once = legacy.clone();
+        run_elf(&mut legacy, all_three, &["banner", "task-log-cap", "patch-info"]).unwrap();
+        assert_eq!(legacy, legacy_once);
+    }
+
+    #[test]
+    fn compact_inverted_branch_1_5_30_x86_and_a64() {
+        // 1) x86_64: applyCheckpointExperimentOverride (call *%rdx; nop; test %al,%al; je +0x63 -> jmp +0x63)
+        let mut buf = vec![0u8; 4096];
+        let (ov_start, ov_end) = (0x100usize, 0x240usize);
+        let jcc_off = ov_start + 0x20;
+        // ff d2; 0f 1f 00; 84 c0; 74 63
+        buf[jcc_off - 7..jcc_off + 2].copy_from_slice(&[0xff, 0xd2, 0x0f, 0x1f, 0x00, 0x84, 0xc0, 0x74, 0x63]);
+        // target = jcc_off + 2 + 0x63: mov 0x50(%rsp), %rax; leave; ret
+        let skip_target = jcc_off + 2 + 0x63;
+        buf[skip_target..skip_target + 7].copy_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x50, 0xc9, 0xc3]);
+
+        // GetCheckpointConfig (상한 256k + 폴백 256k)
+        let (gc_start, gc_end) = (0x400usize, 0x600usize);
+        let orig = 256_000u32.to_le_bytes();
+        let lim_off = gc_start + 0x20;
+        buf[lim_off..lim_off + 2].copy_from_slice(&[0x81, 0xfb]);
+        buf[lim_off + 2..lim_off + 6].copy_from_slice(&orig);
+        buf[lim_off + 6] = 0xba;
+        buf[lim_off + 7..lim_off + 11].copy_from_slice(&orig);
+        buf[lim_off + 11..lim_off + 14].copy_from_slice(&[0x0f, 0x42, 0xda]);
+        let fb_off = gc_start + 0x80;
+        buf[fb_off..fb_off + 3].copy_from_slice(&[0x83, 0x78, 0x0c]);
+        buf[fb_off + 3..fb_off + 9].copy_from_slice(&[0x00, 0x7f, 0x07, 0xc7, 0x40, 0x0c]);
+        buf[fb_off + 9..fb_off + 13].copy_from_slice(&orig);
+
+        let funcs: HashMap<&str, (usize, usize)> = [
+            ("config.applyCheckpointExperimentOverride", (ov_start, ov_end)),
+            ("config.applyFeatureProviderCheckpointOverrideConfig", (0x300, 0x380)),
+            ("utils.GetCheckpointConfig", (gc_start, gc_end)),
+        ]
+        .into_iter()
+        .collect();
+        fn make_ctx<'a>(b: &'a [u8], funcs: &HashMap<&'static str, (usize, usize)>, tok: u32) -> BinaryContext<'a> {
+            BinaryContext {
+                data: b,
+                format: Format::Elf64,
+                arch: Arch::X86_64,
+                segments: Vec::new(),
+                funcs: funcs.clone(),
+                pcln: None,
+                compact_tokens: tok,
+                code_theme: DEFAULT_CODE_THEME.to_string(),
+                tier_models: default_tier_models(),
+                text_section: None,
+                selected_patches: Vec::new(),
+            }
+        }
+
+        assert_eq!(detect_patched_compact_tokens(&make_ctx(&buf, &funcs, 0)), None);
+        let edits = resolve_compact(&make_ctx(&buf, &funcs, 180_000)).expect("1.5.30 x86 compact 1회차");
+        apply(&mut buf, edits);
+        assert_eq!(&buf[jcc_off..jcc_off + 2], &[0xeb, 0x63]);
+        assert_eq!(detect_patched_compact_tokens(&make_ctx(&buf, &funcs, 0)), Some(180_000));
+        let once = buf.clone();
+        let re_edits = resolve_compact(&make_ctx(&buf, &funcs, 180_000)).expect("1.5.30 x86 compact 재패치");
+        apply(&mut buf, re_edits);
+        assert_eq!(buf, once);
+
+        // 2) ARM64: blr xN; tbz w0, #0, +16워드 -> b +16워드
+        let mut abuf = vec![0u8; 4096];
+        let a_ov = (0x100usize, 0x200usize);
+        let a_gc = (0x400usize, 0x600usize);
+        let a_jcc = a_ov.0 + 0x20;
+        let tbz_w0_16 = 0x3600_0000 | (16u32 << 5);
+        put_words(&mut abuf, a_jcc - 4, &[0xd63f_0060, tbz_w0_16]);
+        let limit = a_gc.0 + 16;
+        put_words(&mut abuf, limit, &[0xd29d_0004, 0xf2a0_0064, 0x6b04_007f, 0xd29d_0004, 0xf2a0_0064, 0x9a84_3063]);
+        let fb = a_gc.0 + 128;
+        put_words(&mut abuf, fb - 8, &[0x7100_007f, 0x5400_008c, 0xd29d_0003, 0xf2a0_0063, 0xb900_0c03]);
+        let afuncs = [
+            ("config.applyCheckpointExperimentOverride", a_ov.0, a_ov.1),
+            ("config.applyFeatureProviderCheckpointOverrideConfig", 0x300, 0x380),
+            ("utils.GetCheckpointConfig", a_gc.0, a_gc.1),
+        ];
+        assert_eq!(detect_patched_compact_tokens(&a64_ctx(&abuf, &afuncs, 0, "vs")), None);
+        let a_edits = resolve_compact(&a64_ctx(&abuf, &afuncs, 180_000, "vs")).expect("1.5.30 a64 compact 1회차");
+        apply(&mut abuf, a_edits);
+        assert_eq!(word(&abuf, a_jcc), a64::b(a_jcc, a_jcc + 64).unwrap());
+        assert_eq!(detect_patched_compact_tokens(&a64_ctx(&abuf, &afuncs, 0, "vs")), Some(180_000));
+        let a_once = abuf.clone();
+        let a_re = resolve_compact(&a64_ctx(&abuf, &afuncs, 180_000, "vs")).expect("1.5.30 a64 compact 재패치");
+        apply(&mut abuf, a_re);
+        assert_eq!(abuf, a_once);
     }
 }
