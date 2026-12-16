@@ -1,0 +1,53 @@
+name: Upstream agy Check
+
+on:
+  schedule:
+    # Daily at 00:00 UTC (09:00 KST)
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check latest agy release version
+        id: check
+        run: ./scripts/upstream-check.sh --github-output
+
+      - name: Open tracking issue if newer agy version is available
+        if: steps.check.outputs.update_available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_VER: ${{ steps.check.outputs.baseline_version }}
+          LATEST_VER: ${{ steps.check.outputs.latest_version }}
+          SOURCE: ${{ steps.check.outputs.source }}
+        run: |
+          TITLE="upstream: agy ${LATEST_VER} 출시 감지 (검증 기준 ${BASE_VER})"
+          EXISTING="$(gh issue list --state all --search "agy ${LATEST_VER} in:title" --json number --jq 'length')"
+          if [[ "${EXISTING}" != "0" ]]; then
+            echo "Issue for agy ${LATEST_VER} already exists; skipping."
+            exit 0
+          fi
+
+          gh issue create \
+            --title "${TITLE}" \
+            --body "$(cat <<EOF
+          새 Antigravity CLI (\`agy\`) 버전이 감지되었습니다.
+
+          - **현재 검증 기준선**: \`${BASE_VER}\`
+          - **신규 업스트림 버전**: \`${LATEST_VER}\` (source: \`${SOURCE}\`)
+
+          ### 로컬 패치 호환성 검증 명령
+          \`\`\`bash
+          ./scripts/upstream-verify.sh
+          # 모든 패치 통과 확인 후 공개 기준선 갱신
+          ./scripts/upstream-verify.sh --save-baseline
+          \`\`\`
+          EOF
+          )"

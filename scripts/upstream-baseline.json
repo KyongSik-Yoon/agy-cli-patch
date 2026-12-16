@@ -1,0 +1,24 @@
+{
+  "patcher_version": "0.3.3",
+  "verified_agy_version": "1.5.32",
+  "binary_format": "Elf64 / X86_64",
+  "patches_total": 12,
+  "patches_ok": 12,
+  "failed_patches": [],
+  "patch_ids": [
+    "banner",
+    "batch",
+    "cjk-bold",
+    "code-theme",
+    "compact",
+    "flash-lite-tier",
+    "flash-tier",
+    "nodrip",
+    "patch-info",
+    "pro-tier",
+    "task-log-cap",
+    "tilde-strike"
+  ],
+  "dry_run_ok": true,
+  "updated_at_utc": "2026-12-16T18:23:18Z"
+}
