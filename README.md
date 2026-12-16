@@ -4,7 +4,7 @@
 
 `agy`(Antigravity CLI — **Linux & macOS**, **x86_64 & ARM64/Apple Silicon**) 바이너리의 스트리밍 출력 방식, 마크다운 렌더링 결함, 서브에이전트 모델 티어를 동적 심볼/시그니처 탐색으로 패치하는 초고속 모듈형 도구(Rust)입니다.
 
-릴리즈마다 바뀌는 고정 주소나 스택 변위에 의존하지 않고, `mmap` 제로카피 매핑으로 **ELF64**(Linux) 및 **Mach-O 64**(macOS)의 텍스트 섹션과 Go `.gopclntab`(`ftab`·`funcname`·`cutab`·`filetab`) 메타데이터를 파싱하여 대상 함수를 찾고, 심볼 이름이 바뀌어도 소스 파일 경로(`filetab`)로 폴백합니다. 함수 내부에서는 `CALL`/`BL` 피호출 심볼 역탐색·문자열 VA 역참조·CFG 분기 추적으로 아키텍처별(`x86_64` / `ARM64`) 패치 지점을 검증한 뒤 적용합니다(외부 크레이트 의존성 0, Linux `FICLONE` reflink 및 macOS `codesign -f -s -` 자동 서명 지원). 단, `banner`·`patch-info`·`task-log-cap` 패치는 Linux ARM64에서 지원하지 않고(실행 세그먼트에 문자열·트램펄린을 넣을 여유 공간이 없음), macOS Intel(x86_64)에서는 `patch-info`만 쓸 수 없습니다(정보 문자열을 넣을 0xcc 패딩이 부족). macOS Apple Silicon에서는 티어 고정 패치(`pro-tier`·`flash-tier`·`flash-lite-tier`)와 `task-log-cap`을 포함한 모든 패치를 쓸 수 있습니다.
+릴리즈마다 바뀌는 고정 주소나 스택 변위에 의존하지 않고, `mmap` 제로카피 매핑으로 **ELF64**(Linux) 및 **Mach-O 64**(macOS)의 텍스트 섹션과 Go `.gopclntab`(`ftab`·`funcname`·`cutab`·`filetab`) 메타데이터를 파싱하여 대상 함수를 찾고, 심볼 이름이 바뀌어도 소스 파일 경로(`filetab`)로 폴백합니다. 지정 함수 안에서 패턴이 사라진 버전은 그 함수가 직접 부르는 헬퍼를 1~2단계 따라가 같은 시그니처를 찾습니다. 함수 내부에서는 `CALL`/`BL` 피호출 심볼 역탐색·문자열 VA 역참조·CFG 분기 추적으로 아키텍처별(`x86_64` / `ARM64`) 패치 지점을 검증한 뒤 적용합니다(외부 크레이트 의존성 0, Linux `FICLONE` reflink 및 macOS `codesign -f -s -` 자동 서명 지원). 단, `banner`·`patch-info`·`task-log-cap` 패치는 Linux ARM64에서 지원하지 않고(실행 세그먼트에 문자열·트램펄린을 넣을 여유 공간이 없음), macOS Intel(x86_64)에서는 `patch-info`만 쓸 수 없습니다(정보 문자열을 넣을 0xcc 패딩이 부족). macOS Apple Silicon에서는 티어 고정 패치(`pro-tier`·`flash-tier`·`flash-lite-tier`)와 `task-log-cap`을 포함한 모든 패치를 쓸 수 있습니다.
 
 ## 지원하는 패치 목록 (`--list`)
 
@@ -15,12 +15,12 @@
 | `cjk-bold` | `goldmark/parser.ScanDelimiter` | `` **"문구"**라는 ``, `` **용어(`code`)**는 ``처럼 닫는 `**` 앞 구두점과 뒤 한글 조사가 결합될 때 볼드가 풀리는 현상 수정 |
 | `tilde-strike` | `goldmark/extension.(*strikethroughParser).Parse` | `1.5.0~1.5.6`, `H2~H6` 같은 범위 표기용 단일 물결표(`~`)에 취소선이 그어지는 현상 방지 (`~~` 2개만 취소선으로 인식) |
 | `code-theme` | `render.glamourStyleForScheme` (1.5.14+ `render.glamourStyle`) | `colorScheme: terminal` 사용 시 흐린 회색(`#d0d0d0`)으로 묻히는 코드 블록 테마(`native`)를 선명한 테마(기본 `vs`)로 교체 |
-| `task-log-cap` | `tools.(*runningCommand).waitInBackground.func1` | 백그라운드 `run_command` 출력이 커질 때 매초 전체 덮어쓰기($O(N^2)$)·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용 (Linux ARM64 제외) |
+| `task-log-cap` | `tools.(*runningCommand).waitInBackground.func1` (≤1.5.30) / `tools.(*taskLogWriter).flush` (1.5.31+) | 백그라운드 `run_command` 출력이 커질 때 매초 전체 덮어쓰기($O(N^2)$)·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용 (Linux ARM64 제외) |
 | `compact` | `utils.GetCheckpointConfig`, `config.applyFeatureProviderCheckpointOverrideConfig` | 내장 자동 컴팩션(CHECKPOINT) 발동 임계값(기본 256k)을 `32k~1000k`로 조절 (`180k`로 낮춰 `200k` 단가 할증 전 조기 요약 또는 `500k+`로 높여 1M 모델 원문 맥락 유지, **기본 꺼짐**) |
 | `pro-tier` | `modelutils.modelIDForTier` | `invoke_subagent` 등에서 `pro` 티어가 서버가 계정별로 정한 모델(예: `gemini-4-hydrogen-tiered-xhigh`) 대신 고른 모델(기본 `gemini-4-carbon-high`)로 실행되도록 고정 (**기본 꺼짐**) |
 | `flash-tier` | `modelutils.modelIDForTier` | `flash` 티어를 고른 모델(기본 `gemini-4-neon-medium`)로 고정. `flash_lite`가 없을 때 agy 유틸리티 작업도 이 티어를 씀 (Neon은 1.5.12+, **기본 꺼짐**) |
 | `flash-lite-tier` | `modelutils.modelIDForTier` | `flash_lite` 티어를 고른 모델(기본 `gemini-4-hydrogen-low`)로 고정. agy 유틸리티 작업도 이 티어를 먼저 씀 (Hydrogen은 1.5.9+, **기본 꺼짐**) |
-| `banner` | `render.BannerWithInfo` | 상단 `Antigravity CLI 1.5.7` 옆에 `(patch v0.3.2)` 형태로 패치 버전 표시 (Linux ARM64 제외) |
+| `banner` | `render.BannerWithInfo` | 상단 `Antigravity CLI 1.5.7` 옆에 `(patch v0.3.3)` 형태로 패치 버전 표시 (Linux ARM64 제외) |
 | `patch-info` | `render.BuildHeader` | 로고 아래에 적용된 패치 목록과 모델 티어·컴팩션·코드 테마 설정 표시 (Linux ARM64·macOS Intel 제외, **기본 꺼짐** — `-p all,patch-info`처럼 명시해야 적용) |
 
 ## 설치 및 빌드
@@ -79,6 +79,12 @@ agy-cli-patch -p all,patch-info -o agy-batch
 # 바이너리에 고정된 서브에이전트 티어 표를 한 줄로 확인 (읽기 전용, 고정 안 됐으면 빈 줄)
 agy-cli-patch --tiers
 
+# 새 agy 버전에서 어떤 패치가 아직 맞는지, 왜 실패하는지 진단 (쓰기 없음)
+agy-cli-patch --doctor
+
+# 실제로 쓸 패치와 오프셋만 미리 확인 (쓰기 없음)
+agy-cli-patch -p all,patch-info --dry-run
+
 # 일괄 출력(batch)만 빼고 나머지 패치를 적용해 agy-nodrip 생성
 agy-cli-patch -p nodrip,cjk-bold,tilde-strike,code-theme,task-log-cap,banner -o agy-nodrip
 
@@ -115,6 +121,12 @@ agy-cli-patch --restore
 ```
 
 ## 주의 사항
+
+### agy 업데이트로 패치 지점이 바뀌었을 때
+
+- `--doctor`는 기본 꺼짐 패치까지 전부 해석해 `적용 가능` 또는 `건너뜀: 사유`를 보여줍니다. 바이너리·백업을 쓰지 않습니다.
+- `--dry-run`은 실제 선택(`-p`, `--compact`, 티어 옵션) 그대로 해석만 하고 쓰지 않습니다.
+- `-p all`처럼 `all`로 포함된 기본 패치가 실패하면 경고 후 건너뛰고 나머지를 적용합니다. `-p all,banner`처럼 직접 이름을 적은 패치나 `--compact`·`--pro-tier` 같은 옵션으로 지정한 패치는 실패 시 중단합니다(대화형 선택은 항상 엄격).
 
 ### agy 자체 업데이트
 

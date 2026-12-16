@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -263,8 +263,8 @@ impl PclnTab {
         (start <= end && end <= data.len()).then_some((start, end))
     }
 
-    /// 함수 진입점 파일 오프셋에서 Go 심볼 전체 이름을 O(log nfunc) 이진 탐색으로 찾는다.
-    fn func_at_entry<'a>(&self, data: &'a [u8], target_file_off: usize) -> Option<&'a str> {
+    /// 함수 진입점 파일 오프셋에 해당하는 ftab 인덱스를 O(log nfunc) 이진 탐색으로 찾는다.
+    fn func_index_at_entry(&self, data: &[u8], target_file_off: usize) -> Option<usize> {
         let rel = u32::try_from(target_file_off.checked_sub(self.go_text_off)?).ok()?;
         let (mut lo, mut hi) = (0usize, self.nfunc);
         while lo < hi {
@@ -282,10 +282,22 @@ impl PclnTab {
         if lo < self.nfunc {
             let pos = self.ftab_base.checked_add(lo * 8)?;
             if pos + 4 <= data.len() && read_u32(data, pos) == rel {
-                return self.func_name_at(data, lo);
+                return Some(lo);
             }
         }
         None
+    }
+
+    /// 함수 진입점 파일 오프셋에서 Go 심볼 전체 이름을 찾는다.
+    fn func_at_entry<'a>(&self, data: &'a [u8], target_file_off: usize) -> Option<&'a str> {
+        self.func_index_at_entry(data, target_file_off)
+            .and_then(|idx| self.func_name_at(data, idx))
+    }
+
+    /// 함수 진입점 파일 오프셋에 해당하는 `(시작, 끝)` 범위.
+    fn func_range_at_entry(&self, data: &[u8], entry_off: usize) -> Option<(usize, usize)> {
+        self.func_index_at_entry(data, entry_off)
+            .and_then(|idx| self.func_range(data, idx))
     }
 
     fn func_first_file_off(&self, data: &[u8], idx: usize, max_cu_idx: usize) -> Option<u32> {
@@ -614,6 +626,7 @@ impl<'a> BinaryContext<'a> {
             "runtime.concatstring2",
             "runtime.concatstring3",
             "tools.(*runningCommand).waitInBackground.func1",
+            "tools.(*taskLogWriter).flush", // 1.5.31+ 에서 태스크 로그 버퍼 flush 가 이 이름으로 분리됨
             "goutils.ToValidUTF8StringWithReplacement",
             "handlers.truncateTaskLogOutput",
         ];
@@ -730,6 +743,44 @@ impl<'a> BinaryContext<'a> {
         self.symbol_at_entry(target)
     }
 
+    /// 함수 진입점 파일 오프셋에 해당하는 `(시작, 끝)` 범위.
+    /// `.gopclntab`이 없으면 등록된 `funcs` 범위에서 찾는다.
+    fn func_range_at_entry(&self, entry_off: usize) -> Option<(usize, usize)> {
+        self.pcln
+            .and_then(|p| p.func_range_at_entry(self.data, entry_off))
+            .or_else(|| self.funcs.values().copied().find(|&(s, _)| s == entry_off))
+    }
+
+    /// `[start, end)` 함수가 직접 호출하는 함수들의 `(시작, 끝)` 범위 (중복 없음).
+    /// 심볼 이름이 바뀌거나 호출이 새 헬퍼로 옮겨간 버전에서 호출 그래프를 따라가는 데 쓴다.
+    fn direct_callees(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut add = |target: usize| {
+            if let Some(range) = self.func_range_at_entry(target) {
+                if !out.contains(&range) {
+                    out.push(range);
+                }
+            }
+        };
+        match self.arch {
+            Arch::X86_64 => {
+                for p in start..end.saturating_sub(4) {
+                    if let Some(target) = self.x86_call_target_off(p) {
+                        add(target);
+                    }
+                }
+            }
+            Arch::Arm64 => {
+                for p in (start..end.saturating_sub(3)).step_by(4) {
+                    if let Some(target) = self.a64_bl_target_off(p) {
+                        add(target);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// x86_64 `LEA disp32(%rip), r64`가 가리키는 (레지스터 번호 0..15, 대상 파일 오프셋)
     fn x86_lea_target_off(&self, lea_off: usize) -> Option<(u8, usize)> {
         let w = self.data.get(lea_off..lea_off + 7)?;
@@ -767,6 +818,23 @@ impl<'a> BinaryContext<'a> {
         symbols: &[&str],
         file_suffix: &str,
         label: &str,
+        scan: F,
+    ) -> Result<T, String>
+    where
+        F: FnMut(usize, usize) -> Vec<T>,
+    {
+        self.resolve_in_funcs_deep(symbols, file_suffix, label, 0, scan)
+    }
+
+    /// `resolve_in_funcs` + 직접 피호출 함수 탐색.
+    /// 지정 심볼 안에서 0건이면 `callee_depth` 단계까지 직접 호출 그래프를 내려가며 같은 스캔을 한다.
+    /// (예: 1.5.31 에서 로그 flush 가 waitInBackground.func1 → taskLogWriter.flush 로 분리된 경우)
+    fn resolve_in_funcs_deep<T, F>(
+        &self,
+        symbols: &[&str],
+        file_suffix: &str,
+        label: &str,
+        callee_depth: usize,
         mut scan: F,
     ) -> Result<T, String>
     where
@@ -787,6 +855,38 @@ impl<'a> BinaryContext<'a> {
             }
             if matches.len() > 1 {
                 return Err(format!("{label} 패턴 매칭 실패 (매칭 수: {})", matches.len()));
+            }
+            if callee_depth > 0 {
+                let mut callees: Vec<(usize, usize)> = Vec::new();
+                let mut frontier = named_ranges.clone();
+                for _ in 0..callee_depth {
+                    let mut next = Vec::new();
+                    for &(s, e) in &frontier {
+                        for range in self.direct_callees(s, e) {
+                            if !callees.contains(&range) && !named_ranges.contains(&range) {
+                                callees.push(range);
+                                next.push(range);
+                            }
+                        }
+                    }
+                    if next.is_empty() {
+                        break;
+                    }
+                    frontier = next;
+                }
+                if !callees.is_empty() {
+                    let mut matches: Vec<T> =
+                        callees.iter().flat_map(|&(s, e)| scan(s, e)).collect();
+                    if matches.len() == 1 {
+                        return Ok(matches.pop().unwrap());
+                    }
+                    if matches.len() > 1 {
+                        return Err(format!(
+                            "{label} 패턴 매칭 실패 (직접 피호출 함수 포함 매칭 수: {})",
+                            matches.len()
+                        ));
+                    }
+                }
             }
         }
         if let Some(pcln) = self.pcln {
@@ -2398,10 +2498,20 @@ fn find_all<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = us
 /// Go 문자열은 길이를 따로 들고 다니므로 다른 문자열 사이에 붙어 있어도 된다.
 fn find_model_id_offset(ctx: &BinaryContext, model: &str) -> Result<usize, String> {
     let (lo, hi) = model_id_search_range(ctx)?;
-    find_all(&ctx.data[lo..hi], model.as_bytes())
-        .next()
-        .map(|p| lo + p)
-        .ok_or_else(|| format!("바이너리에 '{model}' 모델 ID 문자열이 없어 쓸 수 없습니다 (예: {MODEL_ID_EXAMPLES})"))
+    // patch-info 가 주입한 요약 문자열에도 모델 ID 가 들어 있다. 그 사본은 ANSI 색상 코드에 둘러싸여
+    // 있으므로, 원본 문자열(색상 코드가 앞에 없는 첫 위치)을 우선한다. 사본만 있으면 그것을 쓴다.
+    let mut ansi_copy = None;
+    for p in find_all(&ctx.data[lo..hi], model.as_bytes()) {
+        let at = lo + p;
+        let decorated = ctx.data[at.saturating_sub(16)..at].contains(&0x1b);
+        if !decorated {
+            return Ok(at);
+        }
+        ansi_copy.get_or_insert(at);
+    }
+    ansi_copy.ok_or_else(|| {
+        format!("바이너리에 '{model}' 모델 ID 문자열이 없어 쓸 수 없습니다 (예: {MODEL_ID_EXAMPLES})")
+    })
 }
 
 /// KNOWN_MODEL_IDS 중 이 바이너리에 들어 있는 것 (순서 유지). 접두어마다 한 번만 훑는다.
@@ -2680,12 +2790,21 @@ fn x86_rel32_target(data: &[u8], disp_off: usize, next_off: usize) -> Option<usi
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X86BannerKind {
+    /// ≤1.5.30: 채널 검사 블록을 덮어쓰고, 뒤에서 다시 읽는 제품명 스택 저장 두 개를 보존한다.
+    Channel,
+    /// 1.5.31+: 제품명/버전을 잇는 `fmt.Sprintf("%s%s", brand, version)` 의 포맷 문자열 참조.
+    Fmt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct X86BannerSite {
     site: usize,
     site_end: usize,
     stores_off: usize,
     stores_len: usize,
     patched: bool,
+    kind: X86BannerKind,
 }
 
 fn x86_two_rsp_stores_len(b: &[u8]) -> Option<usize> {
@@ -2715,10 +2834,11 @@ fn x86_jmp_target(body: &[u8], pos: usize) -> Option<(usize, usize)> {
 /// - 원본(1.5.28+): `test r64, r64; je skip; mov r64, disp(%rsp); mov r64, disp(%rsp); cmp $6; je stab; mov ...; jmp fmt; stab: ... cmpl "stab"`
 /// - 패치 후: `mov r64, disp(%rsp); mov r64, disp(%rsp); lea chan(%rip), %rcx; mov $len, %edx; jmp fmt; nop...`
 fn find_banner_site_x86(ctx: &BinaryContext) -> Result<X86BannerSite, String> {
-    ctx.resolve_in_funcs(
+    ctx.resolve_in_funcs_deep(
         &["render.BannerWithInfo"],
         "cli/render/product_name.go",
         "BannerWithInfo 채널 검사",
+        2,
         |start, end| {
             let body = &ctx.data[start..end];
             let mut matches = Vec::new();
@@ -2779,6 +2899,7 @@ fn find_banner_site_x86(ctx: &BinaryContext) -> Result<X86BannerSite, String> {
                                     stores_off: stores_rel - i,
                                     stores_len,
                                     patched: false,
+                                    kind: X86BannerKind::Channel,
                                 });
                                 i += 1;
                                 continue;
@@ -2813,6 +2934,7 @@ fn find_banner_site_x86(ctx: &BinaryContext) -> Result<X86BannerSite, String> {
                                     stores_off: 0,
                                     stores_len,
                                     patched: true,
+                                    kind: X86BannerKind::Channel,
                                 });
                                 // 패치 끝의 0x90 패딩과 그 직후 코드에서 겹쳐 잡히지 않게 건너뛴다
                                 i = end_rel.max(i + 1);
@@ -2822,6 +2944,12 @@ fn find_banner_site_x86(ctx: &BinaryContext) -> Result<X86BannerSite, String> {
                     }
                 }
                 i += 1;
+            }
+            // 3) 1.5.31+: 제품명/버전을 잇는 `fmt.Sprintf("%s%s", brand, version)` 포맷 문자열 참조
+            if matches.is_empty() {
+                if let Some(site) = find_banner_fmt_site_x86(ctx, start, end) {
+                    matches.push(site);
+                }
             }
             // `.gopclntab` 없는 합성 단위 테스트(뒷부분을 더미 바이트로 채운 55바이트 고정 레이아웃) 호환 폴백
             if matches.is_empty() && ctx.pcln.is_none() {
@@ -2834,6 +2962,7 @@ fn find_banner_site_x86(ctx: &BinaryContext) -> Result<X86BannerSite, String> {
                                 stores_off: 9,
                                 stores_len,
                                 patched: false,
+                                kind: X86BannerKind::Channel,
                             });
                         }
                     }
@@ -2844,6 +2973,44 @@ fn find_banner_site_x86(ctx: &BinaryContext) -> Result<X86BannerSite, String> {
     )
 }
 
+/// 1.5.31+ BannerWithInfo 의 `fmt.Sprintf("%s%s", brand, version)` 포맷 문자열 참조 자리.
+/// `lea rax, "<…>%s%s"; mov ebx, $4; lea rcx, [rsp+…]; mov edi, 2; mov esi, edi; call fmt.Sprintf`
+/// 가 이어지는 경우만 고른다. 패치 후에는 `lea` 가 동굴의 `"%s%s (patch v…)"` 를 가리키고
+/// `mov ebx` 가 그 길이가 된다.
+fn find_banner_fmt_site_x86(ctx: &BinaryContext, start: usize, end: usize) -> Option<X86BannerSite> {
+    let body = &ctx.data[start..end];
+    let mut i = 0usize;
+    while i + 32 <= body.len() {
+        if body[i..i + 3] == [0x48, 0x8d, 0x05] && body[i + 7] == 0xbb {
+            let is_fmt_call = body[i + 12..i + 16] == [0x48, 0x8d, 0x8c, 0x24]
+                && body[i + 20..i + 25] == [0xbf, 2, 0, 0, 0]
+                && body[i + 25..i + 27] == [0x89, 0xfe]
+                && body[i + 27] == 0xe8
+                && ctx.call_target_symbol(start + i + 27) == Some("fmt.Sprintf");
+            if is_fmt_call {
+                let len = read_u32(body, i + 8) as usize;
+                if let Some((_, target)) = ctx.x86_lea_target_off(start + i) {
+                    let s = ctx.data.get(target..)?;
+                    let original = len == 4 && s.starts_with(b"%s%s");
+                    let patched = len > 4 && s.starts_with(b"%s%s (patch v");
+                    if original || patched {
+                        return Some(X86BannerSite {
+                            site: start + i,
+                            site_end: start + i + 12,
+                            stores_off: 0,
+                            stores_len: 0,
+                            patched,
+                            kind: X86BannerKind::Fmt,
+                        });
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// 이미 패치된 banner 가 쓰는 동굴과 기존 채널 문자열의 끝. lea 가 가리키는 채널 문자열 자리에서 구한다.
 fn banner_cave_x86(ctx: &BinaryContext) -> Result<Option<(usize, usize)>, String> {
     let Ok(bs) = find_banner_site_x86(ctx) else {
@@ -2852,11 +3019,18 @@ fn banner_cave_x86(ctx: &BinaryContext) -> Result<Option<(usize, usize)>, String
     if !bs.patched {
         return Ok(None);
     }
-    let lea_off = bs.site + bs.stores_len;
-    let len = read_u32(ctx.data, lea_off + 8) as usize; // mov $len,%edx
+    let lea_off = match bs.kind {
+        X86BannerKind::Channel => bs.site + bs.stores_len,
+        X86BannerKind::Fmt => bs.site,
+    };
+    let len = read_u32(ctx.data, lea_off + 8) as usize; // mov $len, %edx/%ebx
+    let marker: &[u8] = match bs.kind {
+        X86BannerKind::Channel => b"patch v",
+        X86BannerKind::Fmt => b"%s%s (patch v",
+    };
     ctx.x86_lea_target_off(lea_off)
         .map(|(_, p)| p)
-        .filter(|&p| ctx.data.get(p..).is_some_and(|s| s.starts_with(b"patch v")))
+        .filter(|&p| ctx.data.get(p..).is_some_and(|s| s.starts_with(marker)))
         .and_then(|p| Some((p.checked_sub(CAVE_CHAN_OFF)?, p + len)))
         .map(Some)
         .ok_or_else(|| "BannerWithInfo 기존 패치가 가리키는 채널 문자열(\"patch v…\")을 찾을 수 없습니다.".into())
@@ -2889,10 +3063,11 @@ fn find_build_header_call_x86(ctx: &BinaryContext) -> Result<usize, String> {
         };
         dest == concat2 || concat3.and_then(|c3| decode_x86_info_tramp(ctx, dest, c3)).is_some()
     };
-    ctx.resolve_in_funcs(
+    ctx.resolve_in_funcs_deep(
         &["render.BuildHeader"],
         "cli/render/header.go",
         "BuildHeader concatstring2",
+        2,
         |start, end| {
             let body = &ctx.data[start..end];
             let join_calls: Vec<usize> = (0..body.len().saturating_sub(5))
@@ -3255,10 +3430,11 @@ fn resolve_banner_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
 
     let d = ctx.data;
     let is_str_sp = |w: u32| w & 0xffc0_03e0 == 0xf900_03e0;
-    let (site, p, l, fmt_off) = ctx.resolve_in_funcs(
+    let (site, p, l, fmt_off) = ctx.resolve_in_funcs_deep(
         &["render.BannerWithInfo"],
         "cli/render/product_name.go",
         "BannerWithInfo ARM64 채널 검사",
+        2,
         |start, end| {
             let mut matches = Vec::new();
             let mut off = start;
@@ -3346,10 +3522,11 @@ fn resolve_patch_info_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> 
         };
         target_off == concat2_start || (cave..cave + CAVE_MIN).contains(&target_off)
     };
-    let call = ctx.resolve_in_funcs(
+    let call = ctx.resolve_in_funcs_deep(
         &["render.BuildHeader"],
         "cli/render/header.go",
         "BuildHeader ARM64 concatstring2",
+        2,
         |bh_start, bh_end| {
             let join_calls: Vec<usize> = (bh_start..bh_end.saturating_sub(3))
                 .step_by(4)
@@ -3391,13 +3568,16 @@ fn resolve_patch_info_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> 
 fn resolve_banner(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
     match ctx.arch {
         Arch::X86_64 => {
-            // 제품명 옆 괄호 안에 표시: "Antigravity CLI 1.5.7 (patch v0.3.2)"
-            let chan = format!("patch v{}", env!("CARGO_PKG_VERSION")).into_bytes();
-            assert!(chan.len() <= CAVE_TASK_LOG_OFF - CAVE_CHAN_OFF);
-
-            // BannerWithInfo 패치: 빈 채널 대신 주입된 채널 문자열 포맷 루틴 활성화.
+            // BannerWithInfo 패치: 빈 채널(≤1.5.30) 또는 "%s%s" 포맷(1.5.31+) 대신 패치 버전을 주입한다.
             // 패치된 형태도 받아 패치본을 다시 패치할 수 있게 한다 (두 저장 명령의 위치·길이와 분기 끝을 동적으로 유지).
             let bs = find_banner_site_x86(ctx)?;
+            // ≤1.5.30: "Antigravity CLI 1.5.7 (patch v0.3.3)" 의 괄호 안 문자열.
+            // 1.5.31+ : 제품명/버전을 잇는 포맷 자체를 "%s%s (patch v0.3.3)" 로 바꾼다.
+            let chan = match bs.kind {
+                X86BannerKind::Channel => format!("patch v{}", env!("CARGO_PKG_VERSION")).into_bytes(),
+                X86BannerKind::Fmt => format!("%s%s (patch v{})", env!("CARGO_PKG_VERSION")).into_bytes(),
+            };
+            assert!(chan.len() <= CAVE_TASK_LOG_OFF - CAVE_CHAN_OFF);
             let chan_site = bs.site;
             let chan_site_end = bs.site_end;
             let site_len = chan_site_end - chan_site;
@@ -3425,23 +3605,35 @@ fn resolve_banner(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
                 payload: chan_payload,
             }];
 
-            // 원본은 채널 분기 진입 시 제품명 문자열(rax=ptr, rbx=len)을 스택 슬롯에 저장하고,
-            // Sprintf 이후 그 슬롯을 다시 읽어 concatstring2 로 이어 붙인다.
-            // 이 두 저장을 건너뛰면 초기화되지 않은 슬롯을 이어 붙이다 SIGSEGV 가 나므로 그대로 보존한다.
-            let stores = chan_site + bs.stores_off;
-            let mut chan_patch = ctx.data[stores..stores + bs.stores_len].to_vec();
-            let pc = chan_site + chan_patch.len() + 7;
-            let disp_chan = (chan_off as i64) - (pc as i64);
-            chan_patch.extend_from_slice(&[0x48, 0x8d, 0x0d]);
-            chan_patch.extend_from_slice(&(disp_chan as i32).to_le_bytes());
-
-            chan_patch.push(0xba);
-            chan_patch.extend_from_slice(&(chan.len() as u32).to_le_bytes());
-
-            let pc = chan_site + chan_patch.len() + 5;
-            let rel_skip = (chan_site_end as i64) - (pc as i64);
-            chan_patch.push(0xe9);
-            chan_patch.extend_from_slice(&(rel_skip as i32).to_le_bytes());
+            let mut chan_patch = match bs.kind {
+                X86BannerKind::Channel => {
+                    // 원본은 채널 분기 진입 시 제품명 문자열(rax=ptr, rbx=len)을 스택 슬롯에 저장하고,
+                    // Sprintf 이후 그 슬롯을 다시 읽어 concatstring2 로 이어 붙인다.
+                    // 이 두 저장을 건너뛰면 초기화되지 않은 슬롯을 이어 붙이다 SIGSEGV 가 나므로 그대로 보존한다.
+                    let stores = chan_site + bs.stores_off;
+                    let mut p = ctx.data[stores..stores + bs.stores_len].to_vec();
+                    let pc = chan_site + p.len() + 7;
+                    let disp_chan = (chan_off as i64) - (pc as i64);
+                    p.extend_from_slice(&[0x48, 0x8d, 0x0d]);
+                    p.extend_from_slice(&(disp_chan as i32).to_le_bytes());
+                    p.push(0xba);
+                    p.extend_from_slice(&(chan.len() as u32).to_le_bytes());
+                    let pc = chan_site + p.len() + 5;
+                    let rel_skip = (chan_site_end as i64) - (pc as i64);
+                    p.push(0xe9);
+                    p.extend_from_slice(&(rel_skip as i32).to_le_bytes());
+                    p
+                }
+                X86BannerKind::Fmt => {
+                    // `lea rax, chan(%rip); mov ebx, $len` (12바이트)만 바꾼다.
+                    let mut p = vec![0x48, 0x8d, 0x05];
+                    let disp = (chan_off as i64) - ((chan_site + 7) as i64);
+                    p.extend_from_slice(&(disp as i32).to_le_bytes());
+                    p.push(0xbb);
+                    p.extend_from_slice(&(chan.len() as u32).to_le_bytes());
+                    p
+                }
+            };
 
             while chan_patch.len() < site_len {
                 chan_patch.push(0x90);
@@ -3619,10 +3811,10 @@ fn resolve_patch_info(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
 //
 // 구형 핸들러(handlers.(*RunCommandHandler).runTaskListeners.func7)는 LogProgress 직전에
 // handlers.truncateTaskLogOutput(output, 0x40000) 로 256KB 상한을 적용하지만,
-// 신형 CLI 경로(tools.(*runningCommand).waitInBackground.func1)는 매 1초마다 누적 출력 전체를
-// goutils.ToValidUTF8StringWithReplacement 로 복사·치환하고 LogProgress(..., overwrite=true) 로
+// 신형 CLI 경로(tools.(*runningCommand).waitInBackground.func1, 1.5.31+ 는 taskLogWriter.flush)는
+// 매 1초마다 누적 출력 전체를 goutils.ToValidUTF8StringWithReplacement 로 복사·치환하고 LogProgress(..., overwrite=true) 로
 // tasks/task-<step>.log 전체를 덮어써 CPU/GC 폭주와 SSD O(N²) 쓰기 증폭을 유발한다.
-// waitInBackground.func1 의 ToValidUTF8StringWithReplacement 호출을 꼬리 분기 트램펄린으로 교체해
+// 그 ToValidUTF8StringWithReplacement 호출을 꼬리 분기 트램펄린으로 교체해
 // handlers.truncateTaskLogOutput(output, 256KB) 를 호출한다(심볼이 없는 미래 버전은 꼬리 256KB 슬라이스 후
 // ToValidUTF8StringWithReplacement 로 꼬리 분기하는 폴백 트램펄린을 사용한다).
 
@@ -3696,17 +3888,23 @@ fn decode_a64_task_log_tramp(
     None
 }
 
-/// waitInBackground.func1 내부의 `ToValidUTF8StringWithReplacement` (또는 이미 패치된 트램펄린) 호출 위치
+/// 백그라운드 태스크 로그 경로 내부의 `ToValidUTF8StringWithReplacement` (또는 이미 패치된 트램펄린) 호출 위치.
+/// 1.5.30 까지는 waitInBackground.func1 이, 1.5.31+ 에서는 로그 버퍼를 flush 하는
+/// taskLogWriter.flush 가 같은 호출을 갖는다.
 fn find_task_log_call(ctx: &BinaryContext) -> Result<usize, String> {
+    const WAIT_SYMBOLS: [&str; 2] = [
+        "tools.(*runningCommand).waitInBackground.func1",
+        "tools.(*taskLogWriter).flush",
+    ];
     let (tovalid, _) = ctx.get_func("goutils.ToValidUTF8StringWithReplacement")?;
     let trunc = ctx.get_func("handlers.truncateTaskLogOutput").ok().map(|(s, _)| s);
-    let need_memequal =
-        !ctx.funcs.contains_key("tools.(*runningCommand).waitInBackground.func1") && ctx.pcln.is_some();
+    let need_memequal = !WAIT_SYMBOLS.iter().any(|&s| ctx.funcs.contains_key(s)) && ctx.pcln.is_some();
 
-    ctx.resolve_in_funcs(
-        &["tools.(*runningCommand).waitInBackground.func1"],
+    ctx.resolve_in_funcs_deep(
+        &WAIT_SYMBOLS,
         "oneharness/internal/tools/run_command.go",
-        "waitInBackground.func1 ToValidUTF8StringWithReplacement 호출",
+        "백그라운드 태스크 로그 ToValidUTF8StringWithReplacement 호출",
+        2,
         |start, end| match ctx.arch {
             Arch::X86_64 => {
                 if need_memequal
@@ -3758,7 +3956,7 @@ fn task_log_cave_x86(ctx: &BinaryContext) -> Result<Option<(usize, usize)>, Stri
         Some((t.checked_sub(CAVE_TASK_LOG_OFF)?, end))
     })
     .map(Some)
-    .ok_or_else(|| "waitInBackground.func1 이 알아볼 수 없는 task-log-cap 트램펄린을 호출합니다.".into())
+    .ok_or_else(|| "백그라운드 태스크 로그 경로가 알아볼 수 없는 task-log-cap 트램펄린을 호출합니다.".into())
 }
 
 fn resolve_task_log_cap_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
@@ -3829,7 +4027,7 @@ fn resolve_task_log_cap(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
             // - 폴백(truncateTaskLogOutput 부재, 24B):
             //     mov $0x40000, %ecx; cmp %rcx,%rbx; jbe +9; sub %rcx,%rbx; add %rbx,%rax; mov %rcx,%rbx;
             //     jmp ToValidUTF8StringWithReplacement
-            // call 이 아니라 tail jmp 이므로 스택 프레임·리턴 주소·GC 언와인더가 waitInBackground.func1 과
+            // call 이 아니라 tail jmp 이므로 스택 프레임·리턴 주소·GC 언와인더가 원래 함수와
             // 완전히 동일하게 유지된다(outgoing 인자 스필 영역 0x00..0x2f 에 3워드 스필 여유 충분).
             let mut tramp = Vec::with_capacity(24);
             tramp.push(0xb9); // mov $TASK_LOG_CAP_BYTES, %ecx
@@ -3918,7 +4116,7 @@ const PATCH_REGISTRY: &[PatchSpec] = &[
         id: "task-log-cap",
         title: "백그라운드 태스크 로그 상한 적용 (Task Log Cap)",
         description: "백그라운드 run_command 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용",
-        symbol: "tools.(*runningCommand).waitInBackground.func1",
+        symbol: "tools.(*runningCommand).waitInBackground.func1 / tools.(*taskLogWriter).flush",
         default_on: true,
         resolver: resolve_task_log_cap,
     },
@@ -5615,12 +5813,110 @@ fn parse_patch_list(spec_str: &str, args: &mut PatchArgs) -> Result<Vec<&'static
     Ok(out)
 }
 
+/// 사용자가 `-p`/`--*=값` 으로 직접 지정한 패치 ID.
+/// `all` 로 딸려 온 기본 패치와 구분해, 직접 지정한 패치가 실패하면 중단하고
+/// `all` 로 딸려 온 패치가 실패하면 건너뛰는(fail-soft) 데 쓴다.
+fn explicit_patch_ids(spec_str: Option<&str>, args: &PatchArgs) -> HashSet<&'static str> {
+    let mut ids = HashSet::new();
+    if let Some(spec_str) = spec_str {
+        for item in spec_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let id = item.split_once('=').map_or(item, |(k, _)| k.trim());
+            if id == "all" {
+                continue;
+            }
+            if let Some(spec) = PATCH_REGISTRY.iter().find(|p| p.id == id) {
+                ids.insert(spec.id);
+            }
+        }
+    }
+    if args.compact.is_some() {
+        ids.insert("compact");
+    }
+    if args.code_theme.is_some() {
+        ids.insert("code-theme");
+    }
+    for (tier, value) in TIERS.iter().zip(&args.tiers) {
+        if value.is_some() {
+            ids.insert(tier.id);
+        }
+    }
+    ids
+}
+
+/// 선택 목록 중 명시하지 않은 패치 = `all` 로 딸려 온 패치. 이 패치들만 실패를 건너뛴다.
+fn soft_patch_ids(
+    patches: &[&'static PatchSpec],
+    explicit: &HashSet<&'static str>,
+) -> HashSet<&'static str> {
+    patches
+        .iter()
+        .filter(|p| !explicit.contains(p.id))
+        .map(|p| p.id)
+        .collect()
+}
+
+struct ResolvedPatches<'a> {
+    applied: Vec<(&'a PatchSpec, Vec<ByteEdit>)>,
+    skipped: Vec<(&'a PatchSpec, String)>,
+}
+
+/// 패치들을 실제로 해석한다. `soft_ids` 에 든 패치가 실패하면 `skipped` 로 모으고 계속하며,
+/// 그 밖의 패치는 오류를 그대로 반환한다. patch-info 는 다른 패치들의 적용 결과를 요약해야 하므로
+/// 마지막에 해석하고, 그 전에 `ctx.selected_patches` 를 실제 적용 목록으로 좁힌다.
+fn resolve_patches<'a>(
+    ctx: &mut BinaryContext,
+    patches: &'a [&'a PatchSpec],
+    soft_ids: &HashSet<&'static str>,
+) -> Result<ResolvedPatches<'a>, String> {
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    let info_spec = patches.iter().copied().find(|p| p.id == "patch-info");
+
+    for &spec in patches {
+        if spec.id == "patch-info" {
+            continue;
+        }
+        match (spec.resolver)(ctx) {
+            Ok(edits) => applied.push((spec, edits)),
+            Err(e) if soft_ids.contains(spec.id) => skipped.push((spec, e)),
+            Err(e) => return Err(format!("[{}] {e}", spec.id)),
+        }
+    }
+
+    if let Some(spec) = info_spec {
+        ctx.selected_patches = applied
+            .iter()
+            .map(|(s, _)| s.id)
+            .chain(std::iter::once("patch-info"))
+            .collect();
+        match (spec.resolver)(ctx) {
+            Ok(edits) => applied.push((spec, edits)),
+            Err(e) if soft_ids.contains(spec.id) => skipped.push((spec, e)),
+            Err(e) => return Err(format!("[{}] {e}", spec.id)),
+        }
+    } else {
+        ctx.selected_patches = applied.iter().map(|(s, _)| s.id).collect();
+    }
+
+    // patch-info 를 마지막에 풀었으므로 원래 선택 순서로 되돌린다.
+    let order = |spec: &PatchSpec| {
+        patches
+            .iter()
+            .position(|p| p.id == spec.id)
+            .unwrap_or(usize::MAX)
+    };
+    applied.sort_by_key(|(spec, _)| order(spec));
+    skipped.sort_by_key(|(spec, _)| order(spec));
+    Ok(ResolvedPatches { applied, skipped })
+}
+
 fn build_patched_binary(
     src_bin: &Path,
     ctx: &mut BinaryContext,
     patches: &[&'static PatchSpec],
     dst_bin: &Path,
     symlink_name: Option<&str>,
+    soft_ids: &HashSet<&'static str>,
 ) -> Result<(), String> {
     // 최후 방어선: ~/.local/bin 에 링크가 아닌 파일이 있으면 아무것도 쓰기 전에 중단한다
     let link = symlink_name.and_then(local_bin_link);
@@ -5630,11 +5926,12 @@ fn build_patched_binary(
         }
     }
 
-    ctx.selected_patches = patches.iter().map(|p| p.id).collect();
-    let mut resolved = Vec::with_capacity(patches.len());
-    for &spec in patches {
-        let edits = (spec.resolver)(ctx)?;
-        resolved.push((spec, edits));
+    let resolved = resolve_patches(ctx, patches, soft_ids)?;
+    for (spec, reason) in &resolved.skipped {
+        println!("[!] [{}] 패치를 건너뜀: {reason}", spec.id);
+    }
+    if resolved.applied.is_empty() && !patches.is_empty() {
+        return Err("선택한 패치를 하나도 적용할 수 없습니다.".into());
     }
 
     copy_reflink(src_bin, dst_bin)?;
@@ -5645,7 +5942,7 @@ fn build_patched_binary(
             .open(dst_bin)
             .map_err(|e| format!("패치 파일 쓰기 열기 실패 ({}): {e}", dst_bin.display()))?;
 
-        for (_, edits) in &resolved {
+        for (_, edits) in &resolved.applied {
             for edit in edits {
                 file.seek(SeekFrom::Start(edit.offset as u64))
                     .map_err(|e| e.to_string())?;
@@ -5660,7 +5957,7 @@ fn build_patched_binary(
         ctx.arch,
         dst_bin.display()
     );
-    for (spec, edits) in &resolved {
+    for (spec, edits) in &resolved.applied {
         let offs: Vec<String> = edits.iter().map(|e| format!("0x{:x}", e.offset)).collect();
         if spec.id == "compact" {
             println!(
@@ -5716,6 +6013,7 @@ fn build_from_plan(
     ctx: &mut BinaryContext,
     patches: &[&'static PatchSpec],
     plan: &OutputPlan,
+    soft_ids: &HashSet<&'static str>,
 ) -> Result<(), String> {
     for (style, note) in &plan.notes {
         if *style == S_WARN {
@@ -5728,7 +6026,40 @@ fn build_from_plan(
         patches,
         &plan.dst,
         plan.link.as_ref().map(|_| plan.link_name.as_str()),
+        soft_ids,
     )
+}
+
+/// `--dry-run`/`--doctor`: 쓰기 없이 패치별 매칭 결과와 건너뛴 사유를 보여준다.
+fn report_patches(
+    ctx: &mut BinaryContext,
+    patches: &[&'static PatchSpec],
+    soft_ids: &HashSet<&'static str>,
+    doctor: bool,
+) -> Result<(), String> {
+    let resolved = resolve_patches(ctx, patches, soft_ids)?;
+    println!(
+        "[*] 패치 진단 ({:?} / {:?}){}",
+        ctx.format,
+        ctx.arch,
+        if doctor { " — 쓰기 없음" } else { " — dry-run" }
+    );
+    for (spec, edits) in &resolved.applied {
+        let offs: Vec<String> = edits.iter().map(|e| format!("0x{:x}", e.offset)).collect();
+        println!("    - [{}] 적용 가능 ({})", spec.id, offs.join(", "));
+    }
+    for (spec, reason) in &resolved.skipped {
+        println!("    - [{}] 건너뜀: {reason}", spec.id);
+    }
+    println!(
+        "[*] 적용 가능 {}/{}",
+        resolved.applied.len(),
+        patches.len()
+    );
+    if !doctor && resolved.applied.is_empty() && !patches.is_empty() {
+        return Err("선택한 패치를 하나도 적용할 수 없습니다.".into());
+    }
+    Ok(())
 }
 
 fn print_help() {
@@ -5746,6 +6077,8 @@ fn print_help() {
   agy-cli-patch --preset                  기본 프리셋 2종(agy-batch, agy-nodrip) 일괄 생성
   agy-cli-patch -p all --in-place         원본 백업(antigravity.orig) 후 기본 agy에 직접 적용
   agy-cli-patch --restore                 antigravity.orig 백업에서 원본 복구
+  agy-cli-patch --doctor                  모든 패치의 매칭 가능 여부와 실패 사유 진단 (쓰기 없음)
+  agy-cli-patch -p all --dry-run          실제로 쓸 패치·오프셋만 미리 확인 (쓰기 없음)
 
 옵션:
   --bin <경로>              원본 antigravity 바이너리 경로 직접 지정 (미지정 시 자동 탐색)
@@ -5759,6 +6092,8 @@ fn print_help() {
   --preset                  프롬프트 없이 agy-batch와 agy-nodrip 생성
   --in-place                원본 백업 후 기본 바이너리 덮어쓰기
   --restore                 --in-place 백업 복구
+  --dry-run                 선택한 패치를 해석만 하고 바이너리를 쓰지 않음
+  --doctor                  모든 패치를 진단하고 실패 사유를 출력 (쓰기 없음)
   --tiers                   바이너리에 고정된 서브에이전트 티어 표를 한 줄로 출력 (예: pro=gemini-4-carbon-high, 없으면 빈 줄)
   -h, --help                도움말 출력"
     );
@@ -5782,6 +6117,8 @@ fn run() -> Result<(), String> {
     let mut preset_mode = false;
     let mut in_place = false;
     let mut restore_mode = false;
+    let mut dry_run = false;
+    let mut doctor_mode = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -5795,6 +6132,8 @@ fn run() -> Result<(), String> {
             "--preset" => preset_mode = true,
             "--in-place" => in_place = true,
             "--restore" => restore_mode = true,
+            "--dry-run" => dry_run = true,
+            "--doctor" => doctor_mode = true,
             "--bin" => {
                 bin_arg = Some(PathBuf::from(
                     args.next().ok_or("--bin 옵션에 경로가 필요합니다.")?,
@@ -5823,6 +6162,10 @@ fn run() -> Result<(), String> {
             }
             other => return Err(format!("알 수 없는 옵션: {other} (--help 참고)")),
         }
+    }
+
+    if (dry_run || doctor_mode) && restore_mode {
+        return Err("--restore 는 --dry-run/--doctor 와 함께 쓸 수 없습니다.".into());
     }
 
     if tiers_mode {
@@ -5878,7 +6221,8 @@ fn run() -> Result<(), String> {
     if has_backup {
         let mut backup_version = binary_version(&backup_bin);
         // agy 자체 업데이트로 대상이 새 릴리즈 원본으로 바뀌었으면 백업도 그 원본으로 갱신한다
-        if target_version != backup_version {
+        // --dry-run/--doctor 는 읽기 전용이므로 백업도 갱신하지 않는다.
+        if !dry_run && !doctor_mode && target_version != backup_version {
             let cur_mmap = MmapFile::open(&target_bin)?;
             let cur_ctx = BinaryContext::parse(cur_mmap.as_slice())?;
             if should_refresh_backup(&target_version, &backup_version, is_unpatched_cut(&cur_ctx)?) {
@@ -5895,6 +6239,32 @@ fn run() -> Result<(), String> {
     let mmap = MmapFile::open(&src_bin)?;
     let mut ctx = BinaryContext::parse(mmap.as_slice())?;
     cli_args.apply_to(&mut ctx);
+
+    if doctor_mode {
+        // 진단 모드: -p 가 없으면 기본 꺼짐 패치까지 전부 보여준다.
+        let mut args = PatchArgs::default();
+        let mut patches: Vec<&'static PatchSpec> = match patches_arg.as_deref() {
+            Some(spec) => parse_patch_list(spec, &mut args)?,
+            None => PATCH_REGISTRY.iter().collect(),
+        };
+        cli_args.ensure_selected(&mut patches);
+        args.overlay(&cli_args);
+        args.apply_to(&mut ctx);
+        // 어떤 패치가 실패해도 사유를 끝까지 모아 보여준다.
+        let all_soft: HashSet<&'static str> = patches.iter().map(|p| p.id).collect();
+        return report_patches(&mut ctx, &patches, &all_soft, true);
+    }
+
+    if dry_run {
+        let mut args = PatchArgs::default();
+        let mut patches = parse_patch_list(patches_arg.as_deref().unwrap_or("all"), &mut args)?;
+        cli_args.ensure_selected(&mut patches);
+        args.overlay(&cli_args);
+        args.apply_to(&mut ctx);
+        let explicit = explicit_patch_ids(Some(patches_arg.as_deref().unwrap_or("all")), &args);
+        let soft_ids = soft_patch_ids(&patches, &explicit);
+        return report_patches(&mut ctx, &patches, &soft_ids, false);
+    }
 
     let is_tty = unsafe { isatty(0) == 1 };
     if preset_mode
@@ -5917,16 +6287,24 @@ fn run() -> Result<(), String> {
             .map(|(name, _)| plan_output(bin_dir, &target_bin, &src_bin, name))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.message(CLI_IN_PLACE_HINT))?;
+        let explicit = explicit_patch_ids(None, &cli_args);
         for ((_, patches), plan) in jobs.iter().zip(&plans) {
-            build_from_plan(&src_bin, &mut ctx, patches, plan)?;
+            let soft_ids = soft_patch_ids(patches, &explicit);
+            build_from_plan(&src_bin, &mut ctx, patches, plan, &soft_ids)?;
         }
         return Ok(());
     }
 
-    let (chosen_patches, out_name, do_in_place, final_args) =
+    let (chosen_patches, out_name, do_in_place, final_args, soft_ids) =
         if patches_arg.is_none() && output_arg.is_none() && !in_place && cli_args.is_empty() {
             match interactive_wizard(&src_bin, &target_bin, &target_version, &ctx)? {
-                Some(result) => (result.patches, result.out_name, result.in_place, result.args),
+                Some(result) => (
+                    result.patches,
+                    result.out_name,
+                    result.in_place,
+                    result.args,
+                    HashSet::new(),
+                ),
                 None => {
                     println!("취소되었습니다.");
                     return Ok(());
@@ -5944,7 +6322,9 @@ fn run() -> Result<(), String> {
                 "agy-patched"
             };
             let name = output_arg.unwrap_or_else(|| default_out.to_string());
-            (patches, name, in_place, args)
+            let explicit = explicit_patch_ids(patches_arg.as_deref(), &args);
+            let soft_ids = soft_patch_ids(&patches, &explicit);
+            (patches, name, in_place, args, soft_ids)
         };
     final_args.apply_to(&mut ctx);
 
@@ -5956,13 +6336,20 @@ fn run() -> Result<(), String> {
         let backup_mmap = MmapFile::open(&backup_bin)?;
         let mut backup_ctx = BinaryContext::parse(backup_mmap.as_slice())?;
         final_args.apply_to(&mut backup_ctx);
-        build_patched_binary(&backup_bin, &mut backup_ctx, &chosen_patches, &target_bin, None)?;
+        build_patched_binary(
+            &backup_bin,
+            &mut backup_ctx,
+            &chosen_patches,
+            &target_bin,
+            None,
+            &soft_ids,
+        )?;
         println!("[+] 기본 agy 바이너리에 패치 적용 완료: {}", target_bin.display());
         return Ok(());
     }
 
     let plan = plan_output(bin_dir, &target_bin, &src_bin, &out_name).map_err(|e| e.message(CLI_IN_PLACE_HINT))?;
-    build_from_plan(&src_bin, &mut ctx, &chosen_patches, &plan)
+    build_from_plan(&src_bin, &mut ctx, &chosen_patches, &plan, &soft_ids)
 }
 
 fn main() {
@@ -6657,6 +7044,68 @@ mod tests {
     }
 
     #[test]
+    fn x86_banner_fmt_site_1_5_31_and_repatch() {
+        // agy 1.5.31+: 제품명/버전을 잇는 `fmt.Sprintf("%s%s", brand, version)` 포맷 참조를
+        // "%s%s (patch v…)" 로 바꾼다.
+        let mut buf = vec![0u8; 4096];
+        buf[1024..2048].fill(0xcc);
+        let fmt = b"%s%s";
+        buf[32..36].copy_from_slice(fmt);
+
+        let (fn_start, fn_end) = (64usize, 320usize);
+        let (fmt_fn, fmt_fn_end) = (512usize, 576usize);
+        let site = fn_start + 16;
+        let call_off = site + 27;
+        buf[site..site + 3].copy_from_slice(&[0x48, 0x8d, 0x05]);
+        let lea_next = site + 7;
+        buf[site + 3..lea_next].copy_from_slice(&((32i64 - lea_next as i64) as i32).to_le_bytes());
+        buf[site + 7..site + 12].copy_from_slice(&[0xbb, 4, 0, 0, 0]);
+        buf[site + 12..site + 20].copy_from_slice(&[0x48, 0x8d, 0x8c, 0x24, 0x00, 0x01, 0x00, 0x00]);
+        buf[site + 20..site + 25].copy_from_slice(&[0xbf, 2, 0, 0, 0]);
+        buf[site + 25..site + 27].copy_from_slice(&[0x89, 0xfe]);
+        buf[call_off] = 0xe8;
+        buf[call_off + 1..call_off + 5].copy_from_slice(&((fmt_fn as i32) - (call_off as i32 + 5)).to_le_bytes());
+
+        let chan = format!("%s%s (patch v{})", env!("CARGO_PKG_VERSION"));
+        let mut first_round = Vec::new();
+        for round in 0..2 {
+            let edits = {
+                let mut funcs = HashMap::new();
+                funcs.insert("render.BannerWithInfo", (fn_start, fn_end));
+                funcs.insert("fmt.Sprintf", (fmt_fn, fmt_fn_end));
+                let ctx = BinaryContext {
+                    data: &buf,
+                    format: Format::Elf64,
+                    arch: Arch::X86_64,
+                    segments: Vec::new(),
+                    funcs,
+                    pcln: None,
+                    compact_tokens: DEFAULT_COMPACT_TOKENS,
+                    code_theme: DEFAULT_CODE_THEME.to_string(),
+                    tier_models: default_tier_models(),
+                    text_section: None,
+                    selected_patches: Vec::new(),
+                };
+                resolve_banner(&ctx).unwrap_or_else(|e| panic!("{round}회차 banner 매칭 실패: {e}"))
+            };
+            apply(&mut buf, edits);
+
+            // lea 가 동굴의 포맷 문자열을, mov ebx 가 그 길이를 가리킨다.
+            assert_eq!(buf[site], 0x48);
+            assert_eq!(buf[site + 1], 0x8d);
+            assert_eq!(buf[site + 2], 0x05);
+            let chan_off = (site as i64 + 7 + read_i32(&buf, site + 3) as i64) as usize;
+            assert_eq!(&buf[chan_off..chan_off + chan.len()], chan.as_bytes());
+            assert_eq!(read_u32(&buf, site + 8), chan.len() as u32);
+            assert_eq!(chan_off, 1024, "{round}회차: 첫 패치가 쓴 동굴을 다시 써야 함");
+            if round == 0 {
+                first_round = buf.clone();
+            }
+        }
+        assert_eq!(buf, first_round, "패치본을 다시 패치하면 결과가 같아야 함");
+    }
+
+    #[test]
     fn x86_banner_inverted_branch_1_5_28_and_repatch() {
         // agy 1.5.28+ 형태: `cmp $6, %rdx; je stab; mov disp(%rsp), %rcx; jmp fmt; stab: mov ...; cmpl "stab" ... fmt:`
         let mut buf = vec![0u8; 4096];
@@ -7222,6 +7671,155 @@ mod tests {
     }
 
     #[test]
+    fn resolve_in_funcs_deep_follows_direct_callees() {
+        let mut buf = vec![0u8; 1024];
+        let (wait, wait_end) = (64usize, 128usize);
+        let (flush, flush_end) = (256usize, 384usize);
+        let tovalid = 512usize;
+
+        let call_flush = wait + 16;
+        buf[call_flush] = 0xe8;
+        buf[call_flush + 1..call_flush + 5]
+            .copy_from_slice(&((flush as i32) - (call_flush as i32 + 5)).to_le_bytes());
+        let call_tovalid = flush + 32;
+        buf[call_tovalid] = 0xe8;
+        buf[call_tovalid + 1..call_tovalid + 5]
+            .copy_from_slice(&((tovalid as i32) - (call_tovalid as i32 + 5)).to_le_bytes());
+
+        let ctx = BinaryContext {
+            data: &buf,
+            format: Format::Elf64,
+            arch: Arch::X86_64,
+            segments: Vec::new(),
+            funcs: [
+                ("waitInBackground.func1", (wait, wait_end)),
+                ("taskLogWriter.flush", (flush, flush_end)),
+                ("goutils.ToValidUTF8StringWithReplacement", (tovalid, tovalid + 64)),
+            ]
+            .into_iter()
+            .collect(),
+            pcln: None,
+            compact_tokens: DEFAULT_COMPACT_TOKENS,
+            code_theme: DEFAULT_CODE_THEME.to_string(),
+            tier_models: default_tier_models(),
+            text_section: None,
+            selected_patches: Vec::new(),
+        };
+        let scan = |start: usize, end: usize| -> Vec<usize> {
+            (start..end.saturating_sub(4))
+                .filter(|&p| ctx.x86_call_target_off(p) == Some(tovalid))
+                .collect()
+        };
+
+        // depth 0: 지정 함수 안에서는 0건
+        assert!(ctx
+            .resolve_in_funcs(&["waitInBackground.func1"], "run_command.go", "test", scan)
+            .is_err());
+        // depth 1: 직접 피호출하는 flush 안의 호출을 찾는다
+        assert_eq!(
+            ctx.resolve_in_funcs_deep(
+                &["waitInBackground.func1"],
+                "run_command.go",
+                "test",
+                1,
+                scan
+            ),
+            Ok(call_tovalid)
+        );
+        // depth 2: 같은 함수를 중복 탐색하지 않는다
+        assert_eq!(
+            ctx.resolve_in_funcs_deep(
+                &["waitInBackground.func1"],
+                "run_command.go",
+                "test",
+                2,
+                scan
+            ),
+            Ok(call_tovalid)
+        );
+    }
+
+    #[test]
+    fn fail_soft_skips_only_implicit_patches() {
+        let mut args = PatchArgs::default();
+        let patches = parse_patch_list("all,patch-info,compact=180k", &mut args).unwrap();
+        let explicit = explicit_patch_ids(Some("all,patch-info,compact=180k"), &args);
+        let soft = soft_patch_ids(&patches, &explicit);
+        assert!(explicit.contains("patch-info"));
+        assert!(explicit.contains("compact"));
+        assert!(soft.contains("nodrip"));
+        assert!(!soft.contains("patch-info"));
+        assert!(!soft.contains("compact"));
+
+        // 직접 지정만 하면 soft 가 비어 엄격 모드
+        let mut args = PatchArgs::default();
+        let patches = parse_patch_list("nodrip,banner", &mut args).unwrap();
+        let explicit = explicit_patch_ids(Some("nodrip,banner"), &args);
+        assert!(soft_patch_ids(&patches, &explicit).is_empty());
+    }
+
+    #[test]
+    fn resolve_patches_fail_soft_collects_reasons_and_filters_patch_info() {
+        fn ok(_: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
+            Ok(Vec::new())
+        }
+        fn fail(_: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
+            Err("boom".into())
+        }
+        fn info(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
+            if ctx.selected_patches.contains(&"a") {
+                Ok(Vec::new())
+            } else {
+                Err("a missing".into())
+            }
+        }
+        let a = PatchSpec { id: "a", title: "A", description: "", symbol: "", default_on: false, resolver: ok };
+        let b = PatchSpec { id: "b", title: "B", description: "", symbol: "", default_on: false, resolver: fail };
+        let i = PatchSpec {
+            id: "patch-info",
+            title: "I",
+            description: "",
+            symbol: "",
+            default_on: false,
+            resolver: info,
+        };
+        let patches: [&PatchSpec; 3] = [&a, &b, &i];
+        let mut ctx = BinaryContext {
+            data: &[],
+            format: Format::Elf64,
+            arch: Arch::X86_64,
+            segments: Vec::new(),
+            funcs: HashMap::new(),
+            pcln: None,
+            compact_tokens: DEFAULT_COMPACT_TOKENS,
+            code_theme: DEFAULT_CODE_THEME.to_string(),
+            tier_models: default_tier_models(),
+            text_section: None,
+            selected_patches: Vec::new(),
+        };
+
+        let soft: HashSet<&str> = ["b"].into_iter().collect();
+        let r = resolve_patches(&mut ctx, &patches, &soft).unwrap();
+        assert_eq!(r.applied.iter().map(|(s, _)| s.id).collect::<Vec<_>>(), ["a", "patch-info"]);
+        assert_eq!(r.skipped.iter().map(|(s, _)| s.id).collect::<Vec<_>>(), ["b"]);
+        // patch-info 는 실제 적용된 패치만 본다 (실패한 b 제외)
+        assert_eq!(ctx.selected_patches, vec!["a", "patch-info"]);
+
+        // 직접 지정(엄격) 모드에서는 즉시 오류
+        let err = match resolve_patches(&mut ctx, &patches, &HashSet::new()) {
+            Ok(_) => panic!("엄격 모드에서는 실패해야 함"),
+            Err(e) => e,
+        };
+        assert!(err.contains("[b] boom"), "{err}");
+
+        // 모두 soft 면 실패 사유를 모으고 호출부가 최종 판단한다
+        let all_soft: HashSet<&str> = ["a", "b", "patch-info"].into_iter().collect();
+        let r = resolve_patches(&mut ctx, &patches, &all_soft).unwrap();
+        assert_eq!(r.applied.len(), 2);
+        assert_eq!(r.skipped.len(), 1);
+    }
+
+    #[test]
     fn resolvers_tolerate_stack_offset_register_and_callgraph_variations() {
         // 1) tilde-strike: disp32 스택 로드 + 정렬 NOP + 다른 인자 순서여도 CALL parser.ScanDelimiter 역참조로 매칭
         let mut buf = vec![0x90u8; 1024];
@@ -7368,7 +7966,10 @@ mod tests {
             return;
         };
         let base = home.join(".local/share/mise/installs/agy");
-        for ver in ["1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14", "1.5.23", "1.5.25", "1.5.27", "1.5.28", "1.5.30"] {
+        for ver in [
+            "1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14", "1.5.23", "1.5.25", "1.5.27",
+            "1.5.28", "1.5.30", "1.5.31",
+        ] {
             let orig_path = base.join(ver).join("antigravity.orig");
             if !orig_path.exists() {
                 continue;
@@ -7448,6 +8049,22 @@ mod tests {
                     assert_eq!(a, b, "{ver} [{}] 심볼 경로와 filetab 폴백 오프셋이 다름", spec.id);
                     recorded.push((spec.id, a));
                     all_edits.extend(edits);
+                }
+                // 1.5.31+: flush 헬퍼 이름을 모르더라도 waitInBackground.func1 의 직접 피호출
+                // 그래프에서 같은 ToValidUTF8 호출을 찾아야 한다 (P1 call-graph 폴백).
+                if ver == "1.5.31" {
+                    let mut deep_ctx = BinaryContext::parse(&buf).unwrap();
+                    deep_ctx.tier_models = final_tiers.clone();
+                    deep_ctx.funcs.remove("tools.(*taskLogWriter).flush");
+                    let deep = resolve_task_log_cap(&deep_ctx)
+                        .unwrap_or_else(|e| panic!("{ver} [task-log-cap] call-graph 폴백 실패: {e}"));
+                    let deep_offs: Vec<usize> = deep.iter().map(|e| e.offset).collect();
+                    let named = recorded
+                        .iter()
+                        .find(|(id, _)| *id == "task-log-cap")
+                        .map(|(_, offsets)| offsets.clone())
+                        .unwrap();
+                    assert_eq!(deep_offs, named, "{ver} [task-log-cap] call-graph 폴백 오프셋 불일치");
                 }
                 apply(&mut buf, all_edits);
                 (recorded, final_tiers)
