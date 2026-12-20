@@ -626,7 +626,8 @@ impl<'a> BinaryContext<'a> {
             "runtime.concatstring2",
             "runtime.concatstring3",
             "tools.(*runningCommand).waitInBackground.func1",
-            "tools.(*taskLogWriter).flush", // 1.5.31+ 에서 태스크 로그 버퍼 flush 가 이 이름으로 분리됨
+            "tools.(*taskLogWriter).flush", // 1.5.31+: 새로 나온 로그만 뒤에 붙임 (task-log-cap 불필요)
+            "core.(*taskLogWriter).flush",  // 1.6.1+ 에서 옮겨 간 자리
             "goutils.ToValidUTF8StringWithReplacement",
             "handlers.truncateTaskLogOutput",
         ];
@@ -828,7 +829,7 @@ impl<'a> BinaryContext<'a> {
 
     /// `resolve_in_funcs` + 직접 피호출 함수 탐색.
     /// 지정 심볼 안에서 0건이면 `callee_depth` 단계까지 직접 호출 그래프를 내려가며 같은 스캔을 한다.
-    /// (예: 1.5.31 에서 로그 flush 가 waitInBackground.func1 → taskLogWriter.flush 로 분리된 경우)
+    /// (새 버전에서 찾던 코드가 헬퍼 함수로 분리된 경우)
     fn resolve_in_funcs_deep<T, F>(
         &self,
         symbols: &[&str],
@@ -3941,12 +3942,23 @@ fn resolve_patch_info(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
 //
 // 구형 핸들러(handlers.(*RunCommandHandler).runTaskListeners.func7)는 LogProgress 직전에
 // handlers.truncateTaskLogOutput(output, 0x40000) 로 256KB 상한을 적용하지만,
-// 신형 CLI 경로(tools.(*runningCommand).waitInBackground.func1, 1.5.31+ 는 taskLogWriter.flush)는
-// 매 1초마다 누적 출력 전체를 goutils.ToValidUTF8StringWithReplacement 로 복사·치환하고 LogProgress(..., overwrite=true) 로
+// 1.5.30 까지의 신형 CLI 경로(tools.(*runningCommand).waitInBackground.func1)는 매 1초마다
+// 누적 출력 전체를 goutils.ToValidUTF8StringWithReplacement 로 복사·치환하고 LogProgress(..., overwrite=true) 로
 // tasks/task-<step>.log 전체를 덮어써 CPU/GC 폭주와 SSD O(N²) 쓰기 증폭을 유발한다.
 // 그 ToValidUTF8StringWithReplacement 호출을 꼬리 분기 트램펄린으로 교체해
 // handlers.truncateTaskLogOutput(output, 256KB) 를 호출한다(심볼이 없는 미래 버전은 꼬리 256KB 슬라이스 후
 // ToValidUTF8StringWithReplacement 로 꼬리 분기하는 폴백 트램펄린을 사용한다).
+//
+// 1.5.31 부터는 agy 가 taskLogWriter.flush 로 새로 나온 조각만 뒤에 붙인다(첫 쓰기만 overwrite). 여기에 상한을
+// 걸면 조각마다 256KB 를 넘는 부분이 로그에서 사라지기만 한다(1.6.0 에서 30MB 출력 중 8MB 만 남음, CPU 는 같음).
+
+/// 이 버전에는 task-log-cap 이 필요 없다는 사유. 실패가 아니므로 직접 지정했어도 중단하지 않는다.
+const TASK_LOG_UNNEEDED: &str = "이 agy 는 새로 나온 로그만 뒤에 붙입니다 (1.5.31+). 상한을 걸면 로그만 잘립니다";
+
+/// 태스크 로그를 매번 전체 덮어쓰지 않고 뒤에 붙이는 버전인지
+fn task_log_appends(ctx: &BinaryContext) -> bool {
+    ["tools.(*taskLogWriter).flush", "core.(*taskLogWriter).flush"].iter().any(|&s| ctx.funcs.contains_key(s))
+}
 
 const X86_TASK_LOG_FALLBACK_MID: [u8; 14] = [
     0x48, 0x39, 0xcb, // cmp %rcx, %rbx (len <= max?)
@@ -4019,22 +4031,20 @@ fn decode_a64_task_log_tramp(
 }
 
 /// 백그라운드 태스크 로그 경로 내부의 `ToValidUTF8StringWithReplacement` (또는 이미 패치된 트램펄린) 호출 위치.
-/// 1.5.30 까지는 waitInBackground.func1 이, 1.5.31+ 에서는 로그 버퍼를 flush 하는
-/// taskLogWriter.flush 가 같은 호출을 갖는다.
+/// 뒤에 붙이는 방식의 코드를 잘못 고르지 않도록 피호출 함수로 내려가지 않는다.
 fn find_task_log_call(ctx: &BinaryContext) -> Result<usize, String> {
-    const WAIT_SYMBOLS: [&str; 2] = [
-        "tools.(*runningCommand).waitInBackground.func1",
-        "tools.(*taskLogWriter).flush",
-    ];
+    const WAIT_SYMBOL: &str = "tools.(*runningCommand).waitInBackground.func1";
+    if task_log_appends(ctx) {
+        return Err(TASK_LOG_UNNEEDED.into());
+    }
     let (tovalid, _) = ctx.get_func("goutils.ToValidUTF8StringWithReplacement")?;
     let trunc = ctx.get_func("handlers.truncateTaskLogOutput").ok().map(|(s, _)| s);
-    let need_memequal = !WAIT_SYMBOLS.iter().any(|&s| ctx.funcs.contains_key(s)) && ctx.pcln.is_some();
+    let need_memequal = !ctx.funcs.contains_key(WAIT_SYMBOL) && ctx.pcln.is_some();
 
-    ctx.resolve_in_funcs_deep(
-        &WAIT_SYMBOLS,
+    ctx.resolve_in_funcs(
+        &[WAIT_SYMBOL],
         "oneharness/internal/tools/run_command.go",
         "백그라운드 태스크 로그 ToValidUTF8StringWithReplacement 호출",
-        2,
         |start, end| match ctx.arch {
             Arch::X86_64 => {
                 if need_memequal
@@ -4245,8 +4255,8 @@ const PATCH_REGISTRY: &[PatchSpec] = &[
     PatchSpec {
         id: "task-log-cap",
         title: "백그라운드 태스크 로그 상한 적용 (Task Log Cap)",
-        description: "백그라운드 run_command 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용",
-        symbol: "tools.(*runningCommand).waitInBackground.func1 / tools.(*taskLogWriter).flush",
+        description: "백그라운드 run_command 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용 (agy 1.5.30 이하만, 1.5.31+ 는 필요 없음)",
+        symbol: "tools.(*runningCommand).waitInBackground.func1",
         default_on: true,
         resolver: resolve_task_log_cap,
     },
@@ -5990,6 +6000,8 @@ fn soft_patch_ids(
 struct ResolvedPatches<'a> {
     applied: Vec<(&'a PatchSpec, Vec<ByteEdit>)>,
     skipped: Vec<(&'a PatchSpec, String)>,
+    /// 이 버전에는 필요 없어서 적용하지 않은 패치 (실패 아님)
+    unneeded: Vec<(&'a PatchSpec, String)>,
 }
 
 /// 패치들을 실제로 해석한다. `soft_ids` 에 든 패치가 실패하면 `skipped` 로 모으고 계속하며,
@@ -6002,6 +6014,7 @@ fn resolve_patches<'a>(
 ) -> Result<ResolvedPatches<'a>, String> {
     let mut applied = Vec::new();
     let mut skipped = Vec::new();
+    let mut unneeded = Vec::new();
     let info_spec = patches.iter().copied().find(|p| p.id == "patch-info");
 
     for &spec in patches {
@@ -6010,6 +6023,7 @@ fn resolve_patches<'a>(
         }
         match (spec.resolver)(ctx) {
             Ok(edits) => applied.push((spec, edits)),
+            Err(e) if e == TASK_LOG_UNNEEDED => unneeded.push((spec, e)),
             Err(e) if soft_ids.contains(spec.id) => skipped.push((spec, e)),
             Err(e) => return Err(format!("[{}] {e}", spec.id)),
         }
@@ -6039,7 +6053,7 @@ fn resolve_patches<'a>(
     };
     applied.sort_by_key(|(spec, _)| order(spec));
     skipped.sort_by_key(|(spec, _)| order(spec));
-    Ok(ResolvedPatches { applied, skipped })
+    Ok(ResolvedPatches { applied, skipped, unneeded })
 }
 
 fn build_patched_binary(
@@ -6061,6 +6075,9 @@ fn build_patched_binary(
     let resolved = resolve_patches(ctx, patches, soft_ids)?;
     for (spec, reason) in &resolved.skipped {
         println!("[!] [{}] 패치를 건너뜀: {reason}", spec.id);
+    }
+    for (spec, reason) in &resolved.unneeded {
+        println!("[*] [{}] 필요 없음: {reason}", spec.id);
     }
     if resolved.applied.is_empty() && !patches.is_empty() {
         return Err("선택한 패치를 하나도 적용할 수 없습니다.".into());
@@ -6183,10 +6200,13 @@ fn report_patches(
     for (spec, reason) in &resolved.skipped {
         println!("    - [{}] 건너뜀: {reason}", spec.id);
     }
+    for (spec, reason) in &resolved.unneeded {
+        println!("    - [{}] 필요 없음: {reason}", spec.id);
+    }
     println!(
         "[*] 적용 가능 {}/{}",
         resolved.applied.len(),
-        patches.len()
+        patches.len() - resolved.unneeded.len()
     );
     if !doctor && resolved.applied.is_empty() && !patches.is_empty() {
         return Err("선택한 패치를 하나도 적용할 수 없습니다.".into());
@@ -8252,12 +8272,23 @@ mod tests {
                 let mut all_edits = Vec::new();
                 let mut recorded = Vec::new();
                 for spec in PATCH_REGISTRY {
-                    if spec.id == "task-log-cap"
-                        && !run_ctx
-                            .funcs
-                            .contains_key("tools.(*runningCommand).waitInBackground.func1")
-                    {
-                        continue;
+                    if spec.id == "task-log-cap" {
+                        // 1.5.31+ 는 로그를 뒤에 붙이므로 상한을 걸면 안 된다
+                        let nums: Vec<u32> = ver.split('.').map(|n| n.parse().unwrap()).collect();
+                        assert_eq!(task_log_appends(&run_ctx), nums >= vec![1, 5, 31], "{ver}");
+                        if task_log_appends(&run_ctx) {
+                            assert_eq!(resolve_task_log_cap(&run_ctx).err().as_deref(), Some(TASK_LOG_UNNEEDED), "{ver}");
+                            continue;
+                        }
+                        if !run_ctx.funcs.contains_key("tools.(*runningCommand).waitInBackground.func1") {
+                            continue;
+                        }
+                        // 이 호출의 결과는 overwrite=true 상수(mov $1,%r8d)와 함께 LogProgress 로 간다
+                        let call = find_task_log_call(&run_ctx).unwrap_or_else(|e| panic!("{ver} [task-log-cap]: {e}"));
+                        assert!(
+                            buf[call..call + 64].windows(6).any(|w| w == [0x41, 0xb8, 0x01, 0x00, 0x00, 0x00]),
+                            "{ver} [task-log-cap] 전체 덮어쓰기가 아님"
+                        );
                     }
                     if fallback_model.is_none() {
                         if let Some(ti) = tier_index(spec.id) {
@@ -8281,22 +8312,6 @@ mod tests {
                     assert_eq!(a, b, "{ver} [{}] 심볼 경로와 filetab 폴백 오프셋이 다름", spec.id);
                     recorded.push((spec.id, a));
                     all_edits.extend(edits);
-                }
-                // 1.5.31+: flush 헬퍼 이름을 모르더라도 waitInBackground.func1 의 직접 피호출
-                // 그래프에서 같은 ToValidUTF8 호출을 찾아야 한다 (P1 call-graph 폴백).
-                if ver == "1.5.31" {
-                    let mut deep_ctx = BinaryContext::parse(&buf).unwrap();
-                    deep_ctx.tier_models = final_tiers.clone();
-                    deep_ctx.funcs.remove("tools.(*taskLogWriter).flush");
-                    let deep = resolve_task_log_cap(&deep_ctx)
-                        .unwrap_or_else(|e| panic!("{ver} [task-log-cap] call-graph 폴백 실패: {e}"));
-                    let deep_offs: Vec<usize> = deep.iter().map(|e| e.offset).collect();
-                    let named = recorded
-                        .iter()
-                        .find(|(id, _)| *id == "task-log-cap")
-                        .map(|(_, offsets)| offsets.clone())
-                        .unwrap();
-                    assert_eq!(deep_offs, named, "{ver} [task-log-cap] call-graph 폴백 오프셋 불일치");
                 }
                 apply(&mut buf, all_edits);
                 (recorded, final_tiers)
@@ -8496,6 +8511,18 @@ mod tests {
                 apply_x86(&mut b, &funcs_primary, &[r]).unwrap();
             }
             assert_eq!(b, expected, "적용 순서와 상관없이 동일한 동굴 배치가 되어야 함");
+        }
+
+        // 뒤에 붙이는 버전(1.5.31+ tools, 1.6.1+ core)은 직접 지정해도 실패가 아니라 "필요 없음"이고 나머지는 적용한다
+        for flush in ["tools.(*taskLogWriter).flush", "core.(*taskLogWriter).flush"] {
+            let mut ctx = tier_ctx(&base, 0, 0, TIERS.map(|t| t.default_model));
+            ctx.funcs = funcs_primary.iter().map(|&(n, s, e)| (n, (s, e))).collect();
+            ctx.funcs.insert(flush, (1300, 1400));
+            let specs: Vec<&PatchSpec> = PATCH_REGISTRY.iter().filter(|p| ["task-log-cap", "banner"].contains(&p.id)).collect();
+            let r = resolve_patches(&mut ctx, &specs, &HashSet::new()).expect("필요 없는 패치는 중단시키지 않는다");
+            assert_eq!(r.applied.iter().map(|(s, _)| s.id).collect::<Vec<_>>(), ["banner"]);
+            assert_eq!(r.unneeded.iter().map(|(s, _)| s.id).collect::<Vec<_>>(), ["task-log-cap"]);
+            assert!(r.skipped.is_empty());
         }
 
         // 2) 폴백 경로(truncateTaskLogOutput 심볼 부재): 꼬리 256KB 클램프 후 ToValidUTF8 꼬리 분기

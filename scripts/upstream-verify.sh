@@ -121,7 +121,8 @@ patches = {}
 for m in re.finditer(r'^\s*-\s*\[([a-z0-9-]+)\]\s+(.+)$', clean_doc, re.M):
     pid = m.group(1)
     status_raw = m.group(2).strip()
-    ok = status_raw.startswith("적용 가능")
+    # "필요 없음": agy 가 스스로 고쳐 적용하지 않는 패치 (실패 아님)
+    ok = status_raw.startswith(("적용 가능", "필요 없음"))
     patches[pid] = {
         "ok": ok,
         "status": "ok" if ok else "failed",
