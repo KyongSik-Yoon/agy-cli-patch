@@ -15,13 +15,13 @@
 | `cjk-bold` | `goldmark/parser.ScanDelimiter` | `` **"문구"**라는 ``, `` **용어(`code`)**는 ``처럼 닫는 `**` 앞 구두점과 뒤 한글 조사가 결합될 때 볼드가 풀리는 현상 수정 |
 | `tilde-strike` | `goldmark/extension.(*strikethroughParser).Parse` | `1.5.0~1.5.6`, `H2~H6` 같은 범위 표기용 단일 물결표(`~`)에 취소선이 그어지는 현상 방지 (`~~` 2개만 취소선으로 인식) |
 | `code-theme` | `render.glamourStyleForScheme` (1.5.14+ `render.glamourStyle`) | `colorScheme: terminal` 사용 시 흐린 회색(`#d0d0d0`)으로 묻히는 코드 블록 테마(`native`)를 선명한 테마(기본 `vs`)로 교체 |
-| `task-log-cap` | `tools.(*runningCommand).waitInBackground.func1` (≤1.5.30) / `tools.(*taskLogWriter).flush` (1.5.31+) | 백그라운드 `run_command` 출력이 커질 때 매초 전체 덮어쓰기($O(N^2)$)·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용 (Linux ARM64 제외) |
+| `task-log-cap` | `tools.(*runningCommand).waitInBackground.func1` | 백그라운드 `run_command` 출력이 커질 때 매초 전체 덮어쓰기($O(N^2)$)·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용 (**agy 1.5.30 이하만**. 1.5.31부터는 agy가 새로 나온 로그만 뒤에 붙여서 필요 없고, 상한을 걸면 로그만 잘리므로 자동으로 뺌. Linux ARM64 제외) |
 | `compact` | `utils.GetCheckpointConfig`, `config.applyFeatureProviderCheckpointOverrideConfig` | 내장 자동 컴팩션(CHECKPOINT) 발동 임계값(기본 256k)을 `32k~1000k`로 조절 (`180k`로 낮춰 `200k` 단가 할증 전 조기 요약 또는 `500k+`로 높여 1M 모델 원문 맥락 유지, **기본 꺼짐**) |
 | `pro-tier` | `modelutils.modelIDForTier` | `invoke_subagent` 등에서 `pro` 티어가 서버가 계정별로 정한 모델(예: `gemini-4-hydrogen-tiered-xhigh`) 대신 고른 모델(기본 `gemini-4-carbon-high`)로 실행되도록 고정 (**기본 꺼짐**) |
 | `flash-tier` | `modelutils.modelIDForTier` | `flash` 티어를 고른 모델(기본 `gemini-4-neon-medium`)로 고정. `flash_lite`가 없을 때 agy 유틸리티 작업도 이 티어를 씀 (Neon은 1.5.12+, **기본 꺼짐**) |
 | `flash-lite-tier` | `modelutils.modelIDForTier` | `flash_lite` 티어를 고른 모델(기본 `gemini-4-hydrogen-low`)로 고정. agy 유틸리티 작업도 이 티어를 먼저 씀 (Hydrogen은 1.5.9+, **기본 꺼짐**) |
-| `banner` | `render.BannerWithInfo` | 상단 `Antigravity CLI 1.5.7` 옆에 `(patch v0.3.3)` 형태로 패치 버전 표시 (Linux ARM64 제외) |
-| `patch-info` | `render.BuildHeader` | 로고 아래에 적용된 패치 목록과 모델 티어·컴팩션·코드 테마 설정 표시 (Linux ARM64·macOS Intel 제외, **기본 꺼짐** — `-p all,patch-info`처럼 명시해야 적용) |
+| `banner` | `render.BannerWithInfo` | 상단 `Antigravity CLI 1.5.7` 옆에 `(patch v0.3.4)` 형태로 패치 버전 표시 (Linux ARM64 제외) |
+| `patch-info` | `render.BuildHeader` | 로고 아래에 적용된 패치 목록과 모델 티어·컴팩션·코드 테마 설정 표시 (Linux ARM64 제외, macOS Intel은 agy 1.5.30 이상, **기본 꺼짐** — `-p all,patch-info`처럼 명시해야 적용) |
 
 ## 설치 및 빌드
 
@@ -105,6 +105,7 @@ agy-cli-patch -p all,pro-tier,flash-tier,flash-lite-tier -o agy-batch
 # 티어별 모델 지정 (옵션 또는 인라인)
 agy-cli-patch -p all --pro-tier gemini-4-carbon-high --flash-tier gemini-4-neon-high -o agy-batch
 agy-cli-patch -p all,pro-tier=gemini-4-carbon-medium -o agy-batch
+agy-cli-patch -p all --flash-tier gemini-helium-medium --flash-lite-tier gemini-helium-low -o agy-batch
 
 # 마크다운 패치 2종만 적용해 agy-md 생성
 agy-cli-patch -p cjk-bold,tilde-strike -o agy-md
@@ -167,7 +168,7 @@ AGY_CLI_DISABLE_AUTO_UPDATE = "true"
   - agy 유틸리티 모델은 `flash_lite`, 없으면 `flash` 티어를 씁니다. 그래서 `flash-lite-tier`·`flash-tier`는 유틸리티 작업에도 적용되고, `pro-tier`는 적용되지 않습니다.
   - PolicyGuardian 판정과 language server는 설정에서 읽은 티어를 쓰므로, 그 티어를 고정했다면 함께 바뀝니다(정적 분석 기준).
 - 사고 수준(effort)은 모델 ID 끝(`-low`/`-medium`/`-high`/`-xhigh`)으로 정해집니다. `invoke_subagent`에는 effort 인자가 없어서 같은 티어로 뜨는 서브에이전트는 모두 고른 ID의 수준으로 돕니다(패치 전 서버의 `pro` 값 `gemini-4-hydrogen-tiered-xhigh`도 xhigh 하나로 고정). 카본은 `-high`가 가장 높습니다.
-- 모델 ID는 바이너리에 문자열로 들어 있는 것만 쓸 수 있습니다(새 코드를 넣지 않고 기존 문자열을 가리키기 때문). 없는 ID를 주면 패치하지 않고 알립니다. 서버 모델 목록(`agy models`)에 없는 ID는 서브에이전트를 띄울 때 모델을 찾지 못해 실패할 수 있으니 `agy models`에 나오는 ID를 쓰세요.
+- 모델 ID는 바이너리에 문자열로 들어 있는 것과 Helium(`gemini-helium-xhigh`·`-high`·`-medium`·`-low`)을 쓸 수 있습니다. Helium은 서버 목록으로만 내려오고 바이너리(1.6.1 기준)에는 ID가 없어서, 패치가 빈 자리(x86_64는 함수 사이 `0xcc` 패딩, macOS ARM64는 `__TEXT` 끝)에 ID를 직접 써 넣습니다. Linux ARM64에는 빈 자리가 없어 Helium을 고를 수 없습니다. 그 밖의 없는 ID를 주면 패치하지 않고 알립니다. 서버 모델 목록(`agy models`)에 없는 ID는 서브에이전트를 띄울 때 모델을 찾지 못해 실패할 수 있으니 `agy models`에 나오는 ID를 쓰세요.
 - `agy-cli-patch --tiers [--bin <경로>]`는 지금 바이너리에 고정된 티어만 `pro=…,flash=…,flash_lite=…` 한 줄로 출력합니다. 실행 중인 agy의 `/proc/<pid>/exe`처럼 업데이트로 교체돼 지워진 파일도 읽으므로, 라우팅 훅이 실제 티어 표를 확인하는 데 씁니다([agy-decision-lab](https://github.com/KyongSik-Yoon/agy-decision-lab)의 `AGY_TIER_MODELS=auto`).
 - PreToolUse 훅이 `invoke_subagent`의 `Model` 인자를 다른 티어로 바꾸면 그 티어가 쓰입니다. 실행 결과에 `A pre-tool hook changed the arguments of this tool call` 이 보이면 훅이 바꾼 것입니다.
 - 로컬 설정으로 티어를 바꾸는 장치(`admin_settings.json`의 `models.tiers`, `AGY_LLM_GATEWAY_TIER_PRO`·`_FLASH`·`_FLASH_LITE`)는 바이너리를 분석해 보면 LLM 게이트웨이 모드에서만 읽혀, 일반 로그인 환경에서는 효과가 없는 것으로 보입니다.

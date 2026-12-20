@@ -324,7 +324,7 @@ footer .links{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:12px}
 
 <div class="topbar" id="topbar">
   <div class="wrap in">
-    <div class="brand">agy-cli-patch <span>v0.3.3</span></div>
+    <div class="brand">agy-cli-patch <span>v0.3.4</span></div>
     <nav>
       <a class="opt" href="#patches">패치</a>
       <a class="opt" href="#how">원리</a>
@@ -399,7 +399,7 @@ footer .links{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:12px}
       <button class="mini" data-on="0" aria-label="tilde-strike 패치 전후 보기"><span class="lab"><i></i></span><span class="c">1.5.0<span class="tl">~</span><span class="sk">1.5.6, H2</span><span class="tl">~</span>H6</span></button></div>
     <div class="p glow"><div class="id">code-theme</div><div><div class="d"><code>colorScheme: terminal</code> 사용 시 흐린 회색(<code>#d0d0d0</code>)으로 묻히는 코드 블록 테마(<code>native</code>)를 선명한 테마(기본 <code>vs</code>)로 교체합니다.</div><div class="sym">render.glamourStyleForScheme</div></div>
       <button class="mini" data-on="0" aria-label="code-theme 패치 전후 보기"><span class="lab"><i></i></span><span class="c ct"><span class="ct-code"><span class="ct-kw">func</span> <span class="ct-id">Do(req *</span><span class="ct-tp">Req</span><span class="ct-id">)</span></span><span class="ct-tag"></span></span></button></div>
-    <div class="p glow"><div class="id">task-log-cap</div><div><div class="d">백그라운드 <code>run_command</code> 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(<code>256KB</code>)을 적용합니다.<span class="tag">Linux ARM64 제외</span></div><div class="sym">tools.(*runningCommand).waitInBackground.func1 / tools.(*taskLogWriter).flush</div></div>
+    <div class="p glow"><div class="id">task-log-cap</div><div><div class="d">백그라운드 <code>run_command</code> 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(<code>256KB</code>)을 적용합니다. 1.5.31부터는 agy가 새로 나온 로그만 뒤에 붙여 필요 없으므로 자동으로 뺍니다.<span class="tag">1.5.30 이하</span><span class="tag">Linux ARM64 제외</span></div><div class="sym">tools.(*runningCommand).waitInBackground.func1</div></div>
       <button class="mini" data-on="0" aria-label="task-log-cap 패치 전후 보기"><span class="lab"><i></i></span><span class="c"><span class="c-before">94MB/s 덮어쓰기 · GC 폭주</span><span class="c-after">상한 <b>256KB</b> · &lt;truncated&gt;</span></span></button></div>
     <div class="p glow"><div class="id">compact</div><div><div class="d">내장 자동 컴팩션(CHECKPOINT) 기준(기본 <code>256k</code>)을 <code>32k~1000k</code> 범위에서 조절합니다. <code>180k</code>로 낮춰 <code>200k</code> 단가 할증 전에 조기 요약하거나, <code>500k+</code>로 높여 1M 모델의 원문 맥락을 오래 유지할 수 있습니다.<span class="tag">기본 꺼짐</span></div><div class="sym">utils.GetCheckpointConfig · config.applyFeatureProviderCheckpointOverrideConfig</div></div>
       <button class="mini" data-on="0" aria-label="compact 패치 전후 보기"><span class="lab"><i></i></span><span class="c"><span class="c-before">192k / 256k · 압축 대기</span><span class="c-after">192k ≥ 180k<b> → CHECKPOINT (15k)</b></span></span></button></div>
@@ -409,9 +409,9 @@ footer .links{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:12px}
       <button class="mini" data-on="0" aria-label="flash-tier 패치 전후 보기"><span class="lab"><i></i></span><span class="c"><span class="c-before">flash → 서버 지정 모델</span><span class="c-after">flash<b> → gemini-4-neon-medium</b></span></span></button></div>
     <div class="p glow"><div class="id">flash-lite-tier</div><div><div class="d"><code>flash_lite</code> 티어를 고른 모델(기본 <code>gemini-4-hydrogen-low</code>)로 고정합니다. agy 유틸리티 작업도 이 티어를 먼저 씁니다.<span class="tag">Hydrogen 1.5.9+</span><span class="tag">기본 꺼짐</span></div><div class="sym">modelutils.modelIDForTier</div></div>
       <button class="mini" data-on="0" aria-label="flash-lite-tier 패치 전후 보기"><span class="lab"><i></i></span><span class="c"><span class="c-before">flash_lite → 서버 지정 모델</span><span class="c-after">flash_lite<b> → gemini-4-hydrogen-low</b></span></span></button></div>
-    <div class="p glow"><div class="id">banner</div><div><div class="d">상단 <code>Antigravity CLI 1.5.7</code> 옆에 <code>(patch v0.3.3)</code> 형태로 패치 버전을 표시합니다.<span class="tag">Linux ARM64 제외</span></div><div class="sym">render.BannerWithInfo</div></div>
-      <button class="mini" data-on="0" aria-label="banner 패치 전후 보기"><span class="lab"><i></i></span><span class="c">Antigravity CLI 1.5.7<span class="add"> (patch v0.3.3)</span></span></button></div>
-    <div class="p glow"><div class="id">patch-info</div><div><div class="d">로고 아래에 적용된 패치 목록과 모델 티어·컴팩션·코드 테마 설정을 표시합니다. <code>-p all,patch-info</code>처럼 명시해야 적용됩니다.<span class="tag">Linux ARM64·macOS Intel 제외</span><span class="tag">기본 꺼짐</span></div><div class="sym">render.BuildHeader</div></div>
+    <div class="p glow"><div class="id">banner</div><div><div class="d">상단 <code>Antigravity CLI 1.5.7</code> 옆에 <code>(patch v0.3.4)</code> 형태로 패치 버전을 표시합니다.<span class="tag">Linux ARM64 제외</span></div><div class="sym">render.BannerWithInfo</div></div>
+      <button class="mini" data-on="0" aria-label="banner 패치 전후 보기"><span class="lab"><i></i></span><span class="c">Antigravity CLI 1.5.7<span class="add"> (patch v0.3.4)</span></span></button></div>
+    <div class="p glow"><div class="id">patch-info</div><div><div class="d">로고 아래에 적용된 패치 목록과 모델 티어·컴팩션·코드 테마 설정을 표시합니다. <code>-p all,patch-info</code>처럼 명시해야 적용됩니다.<span class="tag">Linux ARM64 제외</span><span class="tag">macOS Intel은 1.5.30+</span><span class="tag">기본 꺼짐</span></div><div class="sym">render.BuildHeader</div></div>
       <button class="mini" data-on="0" aria-label="patch-info 패치 전후 보기"><span class="lab"><i></i></span><span class="c stt">로고 아래</span><span class="rn">│ <b>patches</b>  nodrip · batch · cjk-bold · tilde-strike<br>│ <b>theme</b>    vs · compact 180k<br>│ <b>pro</b>      gemini-4-carbon-high</span></button></div>
   </div>
 </section>
@@ -508,6 +508,9 @@ agy-cli-patch --preset --compact 180k
 
 <span class="c"># 서브에이전트 티어 고정: pro→carbon, flash→neon, flash_lite→hydrogen (x86_64)</span>
 agy-cli-patch -p all,pro-tier,flash-tier,flash-lite-tier -o agy-batch
+
+<span class="c"># 티어를 Helium 으로 고정 (Linux ARM64 제외)</span>
+agy-cli-patch -p all --flash-tier gemini-helium-medium --flash-lite-tier gemini-helium-low -o agy-batch
 
 <span class="c"># 마크다운 패치 2종만 적용해 agy-md 생성</span>
 agy-cli-patch -p cjk-bold,tilde-strike -o agy-md</pre></div>
@@ -941,19 +944,21 @@ part('wizard', function(){
     {id: 'cjk-bold', t: '구두점 뒤 한글 조사 볼드(**) 깨짐 수정 (CJK Bold Fix)', d: '**"문구"**라는, **용어(`code`)**는 처럼 뒤에 한글 조사가 붙어도 볼드 유지', s: 'goldmark/parser.ScanDelimiter', def: true, off: '0xa1b9c91, 0xa1b9cc3'},
     {id: 'tilde-strike', t: '단일 물결표(~) 취소선 오작동 방지 (Double-Tilde Strikethrough)', d: "1.5.0~1.5.6 같은 범위 표기용 단일 '~'에 취소선이 그어지지 않도록 '~~'만 허용", s: 'goldmark/extension.(*strikethroughParser).Parse', def: true, off: '0xa1d5015'},
     {id: 'code-theme', t: '터미널 스킴 코드 블록 가독성 개선 (Terminal Code Theme)', d: 'colorScheme: terminal 사용 시 흐린 회색(#d0d0d0)으로 묻히는 코드 블록 테마(native)를 선명한 테마(기본 vs)로 교체', s: 'render.glamourStyleForScheme', def: true, off: '0xa31fe01, 0xa31fe15'},
-    {id: 'task-log-cap', t: '백그라운드 태스크 로그 상한 적용 (Task Log Cap)', d: '백그라운드 run_command 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용', s: 'tools.(*runningCommand).waitInBackground.func1 / tools.(*taskLogWriter).flush', def: true, off: '0xd882763, 0xb6d92ad'},
+    {id: 'task-log-cap', t: '백그라운드 태스크 로그 상한 적용 (Task Log Cap)', d: '백그라운드 run_command 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용 (agy 1.5.30 이하만, 1.5.31+ 는 필요 없음)', s: 'tools.(*runningCommand).waitInBackground.func1', def: true, off: '0xd882763, 0xb6d92ad'},
     {id: 'compact', t: '자동 컴팩션 토큰 임계값 변경 (Auto-Compact Limit)', d: '내장 자동 컴팩션(CHECKPOINT) 발동 기준(기본 256k)을 원하는 토큰 수(기본 180k, 32k~1000k)로 변경 (기본 꺼짐)', s: 'utils.GetCheckpointConfig', def: false, off: '0x86858d8, 0x84f5e04, 0x84f5e09, 0x84f617d'},
     {id: 'pro-tier', t: '서브에이전트 pro 티어 모델 고정 (Pro Tier Model)', d: "invoke_subagent 등에서 'pro' 티어가 서버 지정 모델 대신 고른 모델(기본 gemini-4-carbon-high)로 실행되도록 고정 (기본 꺼짐)", s: 'modelutils.modelIDForTier', def: false, off: '0x8939f0f'},
     {id: 'flash-tier', t: '서브에이전트 flash 티어 모델 고정 (Flash Tier Model)', d: "'flash' 티어를 고른 모델(기본 gemini-4-neon-medium)로 고정. flash_lite 가 없을 때 agy 유틸리티 작업도 이 티어를 씀 (기본 꺼짐)", s: 'modelutils.modelIDForTier', def: false, off: '0x8939ee5'},
     {id: 'flash-lite-tier', t: '서브에이전트 flash_lite 티어 모델 고정 (Flash-Lite Tier Model)', d: "'flash_lite' 티어를 고른 모델(기본 gemini-4-hydrogen-low)로 고정. agy 유틸리티 작업도 이 티어를 먼저 씀 (기본 꺼짐)", s: 'modelutils.modelIDForTier', def: false, off: '0x8939eb7'},
-    {id: 'banner', t: '제품명 옆 패치 버전 표시 (Patch Version Tag)', d: "상단 'Antigravity CLI 1.5.7' 옆에 '(patch v0.3.3)' 형태로 패치 버전 표시", s: 'render.BannerWithInfo', def: true, off: '0xa8a4287, 0xa326f90'},
+    {id: 'banner', t: '제품명 옆 패치 버전 표시 (Patch Version Tag)', d: "상단 'Antigravity CLI 1.5.7' 옆에 '(patch v0.3.4)' 형태로 패치 버전 표시", s: 'render.BannerWithInfo', def: true, off: '0xa8a4287, 0xa326f90'},
     {id: 'patch-info', t: '상단 배너 적용 패치 정보 표시 (Patch Info)', d: '로고 아래에 적용된 패치 목록과 모델 티어·컴팩션·코드 테마 설정 표시 (기본 꺼짐, -p 로 명시해야 적용)', s: 'render.BuildHeader', def: false, off: '0xa8a42c7, 0xa8a4610, 0xa318180'}
   ];
   var N = P.length, B = 1, ND = 0, TI = 4, CI = 6;
   var THEME_PRESETS = ['vs', 'solarized-light', 'bw', 'github', 'catppuccin-latte', 'xcode'];
-  // KNOWN_MODEL_IDS 중 agy 1.5.7 실행 세그먼트에 문자열로 들어 있는 모델 ID (순서 유지). -/+ 순환 후보이자,
-  // pro-tier 가 가리킬 수 있는 문자열이라 여기 없는 ID 는 거부된다.
-  var MODEL_IDS = ['gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low', 'gemini-4-argon-high', 'gemini-4-argon-medium', 'gemini-4-argon-low', 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium', 'claude-sonnet-5-5-low', 'gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low'];
+  // KNOWN_MODEL_IDS 중 agy 1.5.7 에 쓸 수 있는 모델 ID (순서 유지): 실행 세그먼트에 문자열로 들어 있는 것과,
+  // 패치가 써 넣는 Helium(SERVER_ONLY_MODEL_IDS). -/+ 순환 후보이고, 여기 없는 ID 는 거부된다.
+  var MODEL_IDS = ['gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low', 'gemini-helium-xhigh', 'gemini-helium-high', 'gemini-helium-medium', 'gemini-helium-low', 'gemini-4-argon-high', 'gemini-4-argon-medium', 'gemini-4-argon-low', 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium', 'claude-sonnet-5-5-low', 'gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low'];
+  // Helium 을 고르면 티어마다 ID 를 써 넣는 자리가 하나씩 더 바뀐다 (1.5.7 Linux x86_64 에서 잰 값)
+  var HELIUM_SLOT = {'pro-tier': '0x8939e85', 'flash-tier': '0x8939d28', 'flash-lite-tier': '0x893a087'};
   var MODEL_ID_EXAMPLES = 'gemini-4-carbon-high, gemini-4-neon-medium, gemini-4-hydrogen-low';
   function checkModel(raw){
     var v = String(raw || '').trim().toLowerCase();
@@ -1120,7 +1125,7 @@ part('wizard', function(){
   }
   function flashLines(){ return ln('') + (W.flash ? ln(sp(W.flash[0], W.flash[1])) + ln('') : ''); }
   function draw(){
-    var h = '<div class="hdr"><span><span class="ab">agy-cli-patch</span> <span class="dim">v0.3.3</span></span><span class="dim">ELF · x86_64</span></div>';
+    var h = '<div class="hdr"><span><span class="ab">agy-cli-patch</span> <span class="dim">v0.3.4</span></span><span class="dim">ELF · x86_64</span></div>';
     h += ln(sp('dim', '대상') + sp('gr', DIR + '/antigravity') + '<span class="dim" style="flex:none">1.5.7</span>');
     h += ln('');
     var names = ['패치 선택', '출력 방식', '확인'];
@@ -1197,7 +1202,8 @@ part('wizard', function(){
     L.push(['', '']); L.push(['g', '[+] 패치 적용 내역 (Elf64 / X86_64) -> ' + dst]);
     ch.forEach(function(p){
       var extra = p.id === 'compact' ? ' [' + fmtTok(W.tokens) + ' = ' + W.tokens + ' tokens]' : (p.id === 'code-theme' ? ' [theme = ' + W.tx[0].v + ']' : (txAt(P.indexOf(p)) > 0 ? ' [model = ' + W.tx[txAt(P.indexOf(p))].v + ']' : ''));
-      L.push(['', '    - [' + p.id + '] ' + p.t + extra + ' (' + p.off + ')']);
+      var slot = extra.indexOf('gemini-helium-') >= 0 ? ', ' + HELIUM_SLOT[p.id] : '';
+      L.push(['', '    - [' + p.id + '] ' + p.t + extra + ' (' + p.off + slot + ')']);
     });
     if (inpl) L.push(['g', '[+] 기본 agy 바이너리에 패치 적용 완료: ' + dst]);
     else L.push(['g', '[+] 심볼릭 링크 연결 완료: ' + pl.alink + ' -> ' + dst]);

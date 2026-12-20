@@ -263,6 +263,20 @@ impl PclnTab {
         (start <= end && end <= data.len()).then_some((start, end))
     }
 
+    /// 파일 오프셋을 품은 함수의 ftab 인덱스.
+    fn func_index_containing(&self, data: &[u8], file_off: usize) -> Option<usize> {
+        let (mut lo, mut hi) = (0usize, self.nfunc);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.func_range(data, mid)?.0 <= file_off {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo.checked_sub(1).filter(|&i| self.func_range(data, i).is_some_and(|(s, e)| (s..e).contains(&file_off)))
+    }
+
     /// 함수 진입점 파일 오프셋에 해당하는 ftab 인덱스를 O(log nfunc) 이진 탐색으로 찾는다.
     fn func_index_at_entry(&self, data: &[u8], target_file_off: usize) -> Option<usize> {
         let rel = u32::try_from(target_file_off.checked_sub(self.go_text_off)?).ok()?;
@@ -626,7 +640,8 @@ impl<'a> BinaryContext<'a> {
             "runtime.concatstring2",
             "runtime.concatstring3",
             "tools.(*runningCommand).waitInBackground.func1",
-            "tools.(*taskLogWriter).flush", // 1.5.31+ 에서 태스크 로그 버퍼 flush 가 이 이름으로 분리됨
+            "tools.(*taskLogWriter).flush", // 1.5.31+: 새로 나온 로그만 뒤에 붙임 (task-log-cap 불필요)
+            "core.(*taskLogWriter).flush",  // 1.6.1+ 에서 옮겨 간 자리
             "goutils.ToValidUTF8StringWithReplacement",
             "handlers.truncateTaskLogOutput",
         ];
@@ -828,7 +843,7 @@ impl<'a> BinaryContext<'a> {
 
     /// `resolve_in_funcs` + 직접 피호출 함수 탐색.
     /// 지정 심볼 안에서 0건이면 `callee_depth` 단계까지 직접 호출 그래프를 내려가며 같은 스캔을 한다.
-    /// (예: 1.5.31 에서 로그 flush 가 waitInBackground.func1 → taskLogWriter.flush 로 분리된 경우)
+    /// (새 버전에서 찾던 코드가 헬퍼 함수로 분리된 경우)
     fn resolve_in_funcs_deep<T, F>(
         &self,
         symbols: &[&str],
@@ -2419,11 +2434,16 @@ fn default_tier_models() -> [String; 3] {
 }
 /// 대화형 화면에서 -/+ 로 고르는 후보 (`agy models` 기준, 오케스트레이터 전용 모델 제외).
 /// invoke_subagent 에는 effort 인자가 없어 사고 수준은 ID 끝(-low/-medium/-high/-xhigh)으로 정해진다.
-/// 시작할 때 이 바이너리에 문자열로 들어 있는 것만 남긴다. 여기 없는 새 모델은 e 로 직접 입력한다.
+/// 시작할 때 이 바이너리에 문자열로 들어 있거나 써 넣을 수 있는 것(SERVER_ONLY_MODEL_IDS)만 남긴다.
+/// 여기 없는 새 모델은 e 로 직접 입력한다.
 const KNOWN_MODEL_IDS: &[&str] = &[
     "gemini-4-carbon-high",
     "gemini-4-carbon-medium",
     "gemini-4-carbon-low",
+    "gemini-helium-xhigh",
+    "gemini-helium-high",
+    "gemini-helium-medium",
+    "gemini-helium-low",
     "gemini-4-hydrogen-xhigh",
     "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-medium",
@@ -2446,6 +2466,15 @@ const KNOWN_MODEL_IDS: &[&str] = &[
     "gemini-3.8-flash-low",
 ];
 const MODEL_ID_EXAMPLES: &str = "gemini-4-carbon-high, gemini-4-neon-medium, gemini-4-hydrogen-low";
+
+/// 서버 목록(`agy models`)으로만 내려오고 바이너리에는 문자열이 없는 모델 ID (agy 1.6.1 기준).
+/// 가리킬 문자열이 없으므로 티어마다 빈 자리에 직접 써 넣는다. 오타까지 써 넣지 않도록 확인한 ID 만 둔다.
+const SERVER_ONLY_MODEL_IDS: &[&str] =
+    &["gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"];
+/// 써 넣을 자리 하나의 크기. Go 는 amd64 함수를 32바이트로 정렬하므로 함수 사이 0xcc 는 31바이트까지다.
+const TIER_SLOT_LEN: usize = 24;
+/// x86_64 에서 빈 자리를 찾을 modelIDForTier 앞뒤 범위
+const TIER_SLOT_WINDOW: usize = 64 * 1024;
 
 fn parse_model_id(raw: &str) -> Result<String, String> {
     let id = raw.trim().to_ascii_lowercase();
@@ -2494,27 +2523,138 @@ fn find_all<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = us
     })
 }
 
-/// 모델 ID 문자열이 들어 있는 위치.
+/// 모델 ID 문자열이 원래 들어 있는 위치.
 /// Go 문자열은 길이를 따로 들고 다니므로 다른 문자열 사이에 붙어 있어도 된다.
 fn find_model_id_offset(ctx: &BinaryContext, model: &str) -> Result<usize, String> {
     let (lo, hi) = model_id_search_range(ctx)?;
+    // 다른 티어가 써 넣은 사본을 가리키면 그 티어를 다시 패치할 때 내용이 바뀌므로 세지 않는다
+    let injected: Vec<(usize, usize)> = (0..TIERS.len()).filter_map(|ti| injected_tier_str(ctx, ti)).collect();
     // patch-info 가 주입한 요약 문자열에도 모델 ID 가 들어 있다. 그 사본은 ANSI 색상 코드에 둘러싸여
     // 있으므로, 원본 문자열(색상 코드가 앞에 없는 첫 위치)을 우선한다. 사본만 있으면 그것을 쓴다.
     let mut ansi_copy = None;
     for p in find_all(&ctx.data[lo..hi], model.as_bytes()) {
         let at = lo + p;
+        if injected.iter().any(|&(s, len)| (s..s + len).contains(&at)) {
+            continue;
+        }
         let decorated = ctx.data[at.saturating_sub(16)..at].contains(&0x1b);
         if !decorated {
             return Ok(at);
         }
         ansi_copy.get_or_insert(at);
     }
-    ansi_copy.ok_or_else(|| {
+    // 써 넣을 수 있는 모델은 patch-info 사본에 기대지 않는다 (patch-info 를 다시 패치하면 사라진다)
+    ansi_copy.filter(|_| !SERVER_ONLY_MODEL_IDS.contains(&model)).ok_or_else(|| {
         format!("바이너리에 '{model}' 모델 ID 문자열이 없어 쓸 수 없습니다 (예: {MODEL_ID_EXAMPLES})")
     })
 }
 
-/// KNOWN_MODEL_IDS 중 이 바이너리에 들어 있는 것 (순서 유지). 접두어마다 한 번만 훑는다.
+/// x86_64: modelIDForTier 근처의 빈 자리 (가까운 순).
+/// 모델과 상관없이 같은 목록이라 티어마다 순번으로 나눠 가진다.
+fn free_tier_slots_x86(ctx: &BinaryContext) -> Result<Vec<usize>, String> {
+    let (fn_start, fn_end) = ctx.get_func("modelutils.modelIDForTier").or_else(|e| {
+        let (site, _, _) = find_tier_site_x86(ctx, TIERS[0].tier)?;
+        ctx.pcln
+            .and_then(|p| {
+                p.funcs_in_file(ctx.data, "cortex/modelutils/model_tier.go").into_iter().find(|&(s, e)| (s..e).contains(&site))
+            })
+            .ok_or(e)
+    })?;
+    free_slots_x86(ctx, fn_start, fn_end)
+}
+
+/// x86_64: `[fn_start, fn_end)` 함수 근처의 함수 사이 0xcc 구간(TIER_SLOT_LEN~31바이트) 중 아직 안 쓴 자리 (가까운 순).
+/// 32바이트 이상 구간은 banner / task-log-cap / patch-info 몫이라 고르지 않고, 그 패치들이 남긴 꼬리와
+/// 이미 패치한 티어 분기 안의 0xcc 도 뺀다.
+fn free_slots_x86(ctx: &BinaryContext, fn_start: usize, fn_end: usize) -> Result<Vec<usize>, String> {
+    let (text_lo, text_hi) = ctx.text_section.ok_or("코드 섹션을 찾을 수 없습니다.")?;
+    let tails: Vec<usize> = [banner_cave_x86(ctx), patch_info_cave_x86(ctx), task_log_cave_x86(ctx)]
+        .into_iter()
+        .filter_map(|c| c.ok().flatten().map(|(_, content_end)| content_end))
+        .collect();
+    let lo = fn_start.saturating_sub(TIER_SLOT_WINDOW).max(text_lo);
+    let hi = (fn_end + TIER_SLOT_WINDOW).min(text_hi).min(ctx.data.len());
+    let mut slots = Vec::new();
+    let mut i = lo;
+    while i < hi {
+        if ctx.data[i] != 0xcc {
+            i += 1;
+            continue;
+        }
+        let e = cc_run_end(&ctx.data[..hi], i);
+        let aligned = ctx.off_to_va(e).is_some_and(|va| va % 32 == 0); // 다음 함수의 시작
+        if i > lo && (TIER_SLOT_LEN..32).contains(&(e - i)) && aligned && !(fn_start..fn_end).contains(&i) && !tails.contains(&i) {
+            slots.push(i);
+        }
+        i = e;
+    }
+    slots.sort_by_key(|&s| s.abs_diff(fn_start));
+    Ok(slots)
+}
+
+/// 티어 `ti` 의 모델 ID 를 써 넣을 자리 (TIER_SLOT_LEN 바이트). 이미 써 넣은 자리가 있으면 그대로 쓴다.
+fn tier_slot(ctx: &BinaryContext, ti: usize) -> Result<usize, String> {
+    if let Some((off, _)) = injected_tier_str(ctx, ti) {
+        return Ok(off);
+    }
+    match ctx.arch {
+        Arch::X86_64 => free_tier_slots_x86(ctx)?
+            .get(ti)
+            .copied()
+            .ok_or_else(|| "modelIDForTier 근처에 모델 ID 를 써 넣을 0xcc 여유 공간이 없습니다.".into()),
+        Arch::Arm64 => {
+            let off = tier_slot_a64(ctx, ti)?;
+            let free = ctx.data.get(off..off + TIER_SLOT_LEN).is_some_and(|s| s.iter().all(|&b| b == 0));
+            free.then_some(off).ok_or_else(|| "__TEXT 세그먼트 끝에 모델 ID 를 써 넣을 여유 공간이 없습니다.".into())
+        }
+    }
+}
+
+/// macOS ARM64: banner / task-log-cap / patch-info 가 나눠 쓰는 동굴 바로 뒤
+fn tier_slot_a64(ctx: &BinaryContext, ti: usize) -> Result<usize, String> {
+    if ctx.format != Format::MachO64 {
+        return Err("Linux ARM64 에는 모델 ID 를 써 넣을 여유 공간이 없습니다.".into());
+    }
+    let off = find_cave_a64(ctx)? + CAVE_MIN + ti * TIER_SLOT_LEN;
+    let in_segment = ctx.segments.iter().any(|&(s, _, size)| off >= s && off + TIER_SLOT_LEN <= s + size);
+    in_segment
+        .then_some(off)
+        .ok_or_else(|| "__TEXT 세그먼트 끝에 모델 ID 를 써 넣을 여유 공간이 없습니다.".into())
+}
+
+/// 티어 고정 패치가 써 넣은 모델 ID 문자열 (파일 위치, 길이). 원래 있던 문자열을 가리키면 None.
+fn injected_tier_str(ctx: &BinaryContext, ti: usize) -> Option<(usize, usize)> {
+    let (off, len) = patched_tier_str(ctx, ti)?;
+    let injected = match ctx.arch {
+        // Go 의 원래 문자열은 .rodata / __rodata 에 있다
+        Arch::X86_64 => ctx.text_section.is_some_and(|(lo, hi)| (lo..hi).contains(&off)),
+        Arch::Arm64 => tier_slot_a64(ctx, ti) == Ok(off),
+    };
+    injected.then_some((off, len))
+}
+
+/// 티어 `ti` 가 가리킬 모델 ID 문자열의 위치와, 그 문자열을 준비하는 데 필요한 쓰기.
+fn place_model_id(ctx: &BinaryContext, ti: usize, model: &str) -> Result<(usize, Option<ByteEdit>), String> {
+    let pad = match ctx.arch {
+        Arch::X86_64 => 0xcc,
+        Arch::Arm64 => 0x00,
+    };
+    let old = injected_tier_str(ctx, ti);
+    let missing = match find_model_id_offset(ctx, model) {
+        // 예전에 써 넣은 자리는 원래 패딩으로 되돌린다
+        Ok(off) => return Ok((off, old.map(|(offset, len)| ByteEdit { offset, payload: vec![pad; len] }))),
+        Err(e) => e,
+    };
+    if !SERVER_ONLY_MODEL_IDS.contains(&model) {
+        return Err(missing);
+    }
+    let offset = tier_slot(ctx, ti).map_err(|e| format!("바이너리에 '{model}' 모델 ID 문자열이 없고, {e}"))?;
+    let mut payload = model.as_bytes().to_vec();
+    payload.resize(payload.len().max(old.map_or(0, |(_, len)| len)), pad);
+    Ok((offset, Some(ByteEdit { offset, payload })))
+}
+
+/// KNOWN_MODEL_IDS 중 이 바이너리에 쓸 수 있는 것 (순서 유지). 접두어마다 한 번만 훑는다.
 fn available_model_ids(ctx: &BinaryContext) -> Vec<&'static str> {
     let Ok((lo, hi)) = model_id_search_range(ctx) else {
         return Vec::new();
@@ -2528,6 +2668,11 @@ fn available_model_ids(ctx: &BinaryContext) -> Vec<&'static str> {
                     found[k] = true;
                 }
             }
+        }
+    }
+    if (0..TIERS.len()).all(|ti| tier_slot(ctx, ti).is_ok()) {
+        for (k, id) in KNOWN_MODEL_IDS.iter().enumerate() {
+            found[k] |= SERVER_ONLY_MODEL_IDS.contains(id);
         }
     }
     KNOWN_MODEL_IDS.iter().zip(found).filter_map(|(id, ok)| ok.then_some(*id)).collect()
@@ -2687,8 +2832,8 @@ fn tier_site_found(ctx: &BinaryContext, tier: u8) -> bool {
     }
 }
 
-/// 이미 티어 고정 패치가 돼 있으면 고정된 모델 ID
-fn detect_patched_tier(ctx: &BinaryContext, ti: usize) -> Option<String> {
+/// 이미 티어 고정 패치가 돼 있으면 그 분기가 가리키는 모델 ID 문자열 (파일 위치, 길이)
+fn patched_tier_str(ctx: &BinaryContext, ti: usize) -> Option<(usize, usize)> {
     let tier = TIERS[ti].tier;
     let (str_va, len) = match ctx.arch {
         Arch::X86_64 => {
@@ -2706,14 +2851,19 @@ fn detect_patched_tier(ctx: &BinaryContext, ti: usize) -> Option<String> {
             (page + a64::add_imm12(word(ctx.data, body + 4)), a64::imm16(word(ctx.data, body + 8)) as usize)
         }
     };
-    let str_off = ctx.va_to_off(str_va)?;
-    std::str::from_utf8(ctx.data.get(str_off..str_off + len)?).ok().map(str::to_string)
+    Some((ctx.va_to_off(str_va)?, len))
+}
+
+/// 이미 티어 고정 패치가 돼 있으면 고정된 모델 ID
+fn detect_patched_tier(ctx: &BinaryContext, ti: usize) -> Option<String> {
+    let (off, len) = patched_tier_str(ctx, ti)?;
+    std::str::from_utf8(ctx.data.get(off..off + len)?).ok().map(str::to_string)
 }
 
 fn resolve_tier(ctx: &BinaryContext, ti: usize) -> Result<Vec<ByteEdit>, String> {
     let spec = &TIERS[ti];
     let model = &ctx.tier_models[ti];
-    let model_off = find_model_id_offset(ctx, model)?;
+    let (model_off, model_edit) = place_model_id(ctx, ti, model)?;
     let model_va = ctx.off_to_va(model_off).ok_or("모델 ID 문자열 가상주소 변환 실패")?;
     match ctx.arch {
         Arch::X86_64 => {
@@ -2726,13 +2876,13 @@ fn resolve_tier(ctx: &BinaryContext, ti: usize) -> Result<Vec<ByteEdit>, String>
             code.extend_from_slice(&(model.len() as u32).to_le_bytes());
             code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xff, 0xc9, 0xc3]); // error = nil; leave; ret
             code.resize(len, 0xcc);
-            Ok(vec![ByteEdit { offset: site, payload: code }])
+            Ok(std::iter::once(ByteEdit { offset: site, payload: code }).chain(model_edit).collect())
         }
         Arch::Arm64 => {
             let (body, tail, _) = find_tier_site_a64(ctx, spec.tier)?;
             let pc = ctx.off_to_va(body).ok_or("ADRP 명령어 가상주소 변환 실패")?;
             let tail_va = ctx.off_to_va(tail).ok_or("반환 꼬리 가상주소 변환 실패")?;
-            Ok(vec![ByteEdit {
+            let branch = ByteEdit {
                 offset: body,
                 payload: words(&[
                     a64::adrp(0, pc, model_va)?,
@@ -2740,7 +2890,8 @@ fn resolve_tier(ctx: &BinaryContext, ti: usize) -> Result<Vec<ByteEdit>, String>
                     a64::movz(1, model.len() as u32),
                     a64::b(pc + 12, tail_va)?,
                 ]),
-            }])
+            };
+            Ok(std::iter::once(branch).chain(model_edit).collect())
         }
     }
 }
@@ -3046,7 +3197,7 @@ fn decode_x86_info_tramp(ctx: &BinaryContext, tramp: usize, concat3: usize) -> O
     if x86_rel32_target(d, tramp + 14, tramp + 18) != Some(concat3) {
         return None;
     }
-    let info_off = x86_rel32_target(d, tramp + 3, tramp + 7)?;
+    let (_, info_off) = ctx.x86_lea_target_off(tramp)?; // 본문이 다른 세그먼트에 있을 수 있어 가상주소로 구한다
     (info_off >= CAVE_INFO_OFF && d.get(info_off..).is_some_and(|s| s.starts_with(b"\n\n")))
         .then_some((info_off, tramp + 18))
 }
@@ -3415,6 +3566,105 @@ fn a64_va(ctx: &BinaryContext, off: usize) -> Result<usize, String> {
     ctx.off_to_va(off).ok_or_else(|| format!("가상주소 변환 실패 (@0x{off:x})"))
 }
 
+/// `off` 가 징검다리(`adrp x16; add x16; br x16`)면 그 목적지, 아니면 `off` 그대로
+fn a64_through_veneer(ctx: &BinaryContext, off: usize) -> usize {
+    match ctx.a64_adrp_add_target_off(off) {
+        Some((a64::X16, dest)) if off + 12 <= ctx.data.len() && word(ctx.data, off + 8) == a64::BR_X16 => dest,
+        _ => off,
+    }
+}
+
+/// `near` 를 품은 함수 뒤쪽에서 징검다리를 놓을 수 있는 12바이트 빈 자리.
+/// Go 는 ARM64 함수를 16바이트로 정렬하고 남는 곳을 0 으로 채운다. 함수 끝의 상수를 빈 자리로 착각하지 않도록
+/// 마지막 명령이 함수 처음으로 돌아가는 `b`(스택 확장 뒤 재시도)인 함수만 쓴다.
+fn free_veneers_a64<'c>(ctx: &'c BinaryContext, near: usize) -> impl Iterator<Item = usize> + 'c {
+    let d = ctx.data;
+    let found = ctx.pcln.and_then(|p| Some((p, p.func_index_containing(d, near)?)));
+    found.into_iter().flat_map(move |(p, idx)| {
+        (idx + 1..(idx + 4096).min(p.nfunc)).filter_map(move |k| {
+            let (start, end) = p.func_range(d, k)?;
+            let gap = end.checked_sub(12)?;
+            let last = gap.checked_sub(4).filter(|&l| l > start)?;
+            let retry = a64::is_b(word(d, last)) && a64::branch26_target(word(d, last), last) == start;
+            (retry && d[gap..end].iter().all(|&b| b == 0)).then_some(gap)
+        })
+    })
+}
+
+/// `call_off` 의 BL 을 동굴의 트램펄린으로 돌린다. ±128MB 를 넘으면 근처 빈 자리에 징검다리를 놓는다.
+/// 징검다리는 x16 만 쓰고 스택·리턴 주소(x30)를 건드리지 않아 직접 부른 것과 같다.
+/// `nth`: 여러 패치를 같은 원본에서 함께 계산해도 겹치지 않게 패치마다 다른 순번을 쓴다.
+fn a64_call_cave(ctx: &BinaryContext, call_off: usize, tramp_off: usize, cave: usize, nth: usize) -> Result<Vec<ByteEdit>, String> {
+    let (call_va, tramp_va) = (a64_va(ctx, call_off)?, a64_va(ctx, tramp_off)?);
+    let far = match a64::bl(call_va, tramp_va) {
+        Ok(bl) => return Ok(vec![ByteEdit { offset: call_off, payload: words(&[bl]) }]),
+        Err(e) => e,
+    };
+    let own = ctx.a64_bl_target_off(call_off).filter(|&t| {
+        let dest = a64_through_veneer(ctx, t);
+        dest != t && (cave..cave + CAVE_MIN).contains(&dest)
+    });
+    let veneer = own.or_else(|| free_veneers_a64(ctx, call_off).nth(nth)).ok_or(far)?;
+    let veneer_va = a64_va(ctx, veneer)?;
+    Ok(vec![
+        ByteEdit {
+            offset: veneer,
+            payload: words(&[
+                a64::adrp(a64::X16, veneer_va, tramp_va)?,
+                a64::add_imm(a64::X16, a64::X16, tramp_va & 0xfff),
+                a64::BR_X16,
+            ]),
+        },
+        ByteEdit { offset: call_off, payload: words(&[a64::bl(call_va, veneer_va)?]) },
+    ])
+}
+
+/// 제품명/버전을 잇는 `fmt.Sprintf("%s%s", brand, version)` 의 포맷 문자열 참조 (x86 의 `find_banner_fmt_site_x86`).
+/// `adrp x0; add x0; orr x1,xzr,#4; … ; orr x3,xzr,#2; mov x4,x3; bl fmt.Sprintf` 의 앞 세 명령만 바꾼다.
+fn resolve_banner_fmt_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
+    const ORR_X1_4: u32 = 0xb27e_03e1;
+    const ORR_X3_2: u32 = 0xb27f_03e3;
+    let cave = find_cave_a64(ctx)?;
+    let site = ctx.resolve_in_funcs_deep(
+        &["render.BannerWithInfo"],
+        "cli/render/product_name.go",
+        "BannerWithInfo ARM64 채널 검사·포맷",
+        2,
+        |start, end| {
+            (start..end.saturating_sub(40))
+                .step_by(4)
+                .filter(|&off| {
+                    let Some((0, s)) = ctx.a64_adrp_add_target_off(off) else {
+                        return false;
+                    };
+                    let s = ctx.data.get(s..).unwrap_or_default();
+                    let len = word(ctx.data, off + 8);
+                    let original = len == ORR_X1_4 && s.starts_with(b"%s%s");
+                    let patched = a64::is_movz(len) && a64::rd(len) == 1 && s.starts_with(b"%s%s (patch v");
+                    // 인자 2개로 곧바로 Sprintf 를 부르는지 (프레임 크기에 따라 x2 준비가 1~2 명령)
+                    let call = (off + 12..off + 40).step_by(4).find(|&p| a64::is_bl(word(ctx.data, p)));
+                    (original || patched)
+                        && call.is_some_and(|c| {
+                            ctx.call_target_symbol(c) == Some("fmt.Sprintf")
+                                && (off + 12..c).step_by(4).any(|p| word(ctx.data, p) == ORR_X3_2)
+                        })
+                })
+                .collect()
+        },
+    )?;
+    let fmt = format!("%s%s (patch v{})", env!("CARGO_PKG_VERSION")).into_bytes();
+    assert!(fmt.len() <= CAVE_TASK_LOG_OFF - CAVE_CHAN_OFF);
+    let fmt_off = cave + CAVE_CHAN_OFF;
+    let (site_va, fmt_va) = (a64_va(ctx, site)?, a64_va(ctx, fmt_off)?);
+    Ok(vec![
+        ByteEdit { offset: fmt_off, payload: fmt.clone() },
+        ByteEdit {
+            offset: site,
+            payload: words(&[a64::adrp(0, site_va, fmt_va)?, a64::add_imm(0, 0, fmt_va & 0xfff), a64::movz(1, fmt.len() as u32)]),
+        },
+    ])
+}
+
 /// BannerWithInfo 채널 검사 (원본):
 ///   ldp xP, xL, [xBase, #..]; cbz xL, skip
 ///   str x1, [sp, #..]; str x0, [sp, #..]; cmp xL, #6; b.ne fmt   ("stable" 검사)
@@ -3517,7 +3767,7 @@ fn resolve_patch_info_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> 
 
     let d = ctx.data;
     let is_target_bl = |bl_off: usize| -> bool {
-        let Some(target_off) = ctx.a64_bl_target_off(bl_off) else {
+        let Some(target_off) = ctx.a64_bl_target_off(bl_off).map(|t| a64_through_veneer(ctx, t)) else {
             return false;
         };
         target_off == concat2_start || (cave..cave + CAVE_MIN).contains(&target_off)
@@ -3555,14 +3805,12 @@ fn resolve_patch_info_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> 
                 .collect()
         },
     )?;
-    Ok(vec![
+    let mut edits = vec![
         ByteEdit { offset: info_off, payload: info },
         ByteEdit { offset: tramp_off, payload: tramp },
-        ByteEdit {
-            offset: call,
-            payload: words(&[a64::bl(a64_va(ctx, call)?, tramp_va)?]),
-        },
-    ])
+    ];
+    edits.extend(a64_call_cave(ctx, call, tramp_off, cave, 1)?);
+    Ok(edits)
 }
 
 fn resolve_banner(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
@@ -3571,8 +3819,8 @@ fn resolve_banner(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
             // BannerWithInfo 패치: 빈 채널(≤1.5.30) 또는 "%s%s" 포맷(1.5.31+) 대신 패치 버전을 주입한다.
             // 패치된 형태도 받아 패치본을 다시 패치할 수 있게 한다 (두 저장 명령의 위치·길이와 분기 끝을 동적으로 유지).
             let bs = find_banner_site_x86(ctx)?;
-            // ≤1.5.30: "Antigravity CLI 1.5.7 (patch v0.3.3)" 의 괄호 안 문자열.
-            // 1.5.31+ : 제품명/버전을 잇는 포맷 자체를 "%s%s (patch v0.3.3)" 로 바꾼다.
+            // ≤1.5.30: "Antigravity CLI 1.5.7 (patch v0.3.4)" 의 괄호 안 문자열.
+            // 1.5.31+ : 제품명/버전을 잇는 포맷 자체를 "%s%s (patch v0.3.4)" 로 바꾼다.
             let chan = match bs.kind {
                 X86BannerKind::Channel => format!("patch v{}", env!("CARGO_PKG_VERSION")).into_bytes(),
                 X86BannerKind::Fmt => format!("%s%s (patch v{})", env!("CARGO_PKG_VERSION")).into_bytes(),
@@ -3645,7 +3893,8 @@ fn resolve_banner(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
             });
             Ok(edits)
         }
-        Arch::Arm64 => resolve_banner_a64(ctx),
+        // 채널 검사가 있던 옛 형태를 먼저 찾고, 없으면 포맷 문자열을 바꾼다
+        Arch::Arm64 => resolve_banner_a64(ctx).or_else(|_| resolve_banner_fmt_a64(ctx)),
     }
 }
 
@@ -3723,6 +3972,77 @@ fn patch_info_text(ctx: &BinaryContext) -> String {
     lines.join("\n")
 }
 
+/// patch-info 트램펄린 (18바이트): `lea info(%rip),%r8; mov $len,%r9d; jmp concatstring3`
+fn x86_info_tramp(ctx: &BinaryContext, tramp: usize, info: usize, info_len: usize, concat3: usize) -> Result<Vec<u8>, String> {
+    let va = |off: usize| ctx.off_to_va(off).map(|v| v as i64).ok_or("패치 정보 가상주소 변환 실패");
+    let rel = |target: i64, next: i64| i32::try_from(target - next).map_err(|_| "패치 정보 변위 범위 초과".to_string());
+    let mut t = vec![0x4c, 0x8d, 0x05];
+    t.extend_from_slice(&rel(va(info)?, va(tramp)? + 7)?.to_le_bytes());
+    t.extend_from_slice(&[0x41, 0xb9]);
+    t.extend_from_slice(&(info_len as u32).to_le_bytes());
+    t.push(0xe9);
+    t.extend_from_slice(&rel(va(concat3)?, va(tramp)? + 18)?.to_le_bytes());
+    Ok(t)
+}
+
+/// macOS: `__DATA_CONST` 마지막 섹션 뒤의 페이지 정렬 여백 [시작, 끝). 실행은 못 하지만 문자열은 둘 수 있다.
+/// 메모리에서 뒤따르는 zerofill 섹션이 없어 다른 데이터와 겹치지 않는다. 섹션 헤더로 정하므로 패치 후에도 같다.
+fn macho_const_tail(ctx: &BinaryContext) -> Option<(usize, usize)> {
+    let d = ctx.data;
+    if ctx.format != Format::MachO64 || d.len() < 32 {
+        return None;
+    }
+    let mut off = 32usize;
+    for _ in 0..read_u32(d, 16) {
+        if read_u32(d, off) == 0x19 && d[off + 8..off + 24].starts_with(b"__DATA_CONST\0") {
+            let (vmsize, fileoff, filesize) = (read_u64(d, off + 32), read_u64(d, off + 40), read_u64(d, off + 48));
+            let sects = (0..read_u32(d, off + 64) as usize).map(|k| off + 72 + k * 80);
+            let last_end = sects.map(|s| u64::from(read_u32(d, s + 48)) + read_u64(d, s + 40)).max()?;
+            let (start, end) = ((last_end as usize + 15) & !15, (fileoff + filesize) as usize);
+            return (vmsize == filesize && last_end >= fileoff && start < end && end <= d.len()).then_some((start, end));
+        }
+        off += read_u32(d, off + 4) as usize;
+    }
+    None
+}
+
+/// macOS Intel: `__text` 에 본문을 둘 만한 0xcc 구간이 없어, 본문은 `__DATA_CONST` 여백에 두고
+/// 트램펄린만 BuildHeader 근처 함수 사이 빈 자리에 둔다.
+fn resolve_patch_info_split_x86(
+    ctx: &BinaryContext,
+    call_site: usize,
+    concat3: usize,
+    mut info: Vec<u8>,
+    (tail, tail_end): (usize, usize),
+    own: Option<(usize, usize)>,
+) -> Result<Vec<ByteEdit>, String> {
+    let info_len = info.len();
+    let tramp = match own {
+        Some((_, tramp_end)) => {
+            let old_len = read_u32(ctx.data, tramp_end - 9) as usize; // mov $len, %r9d
+            info.resize(info_len.max(old_len), 0);
+            tramp_end - 18
+        }
+        None => free_slots_x86(ctx, call_site, call_site)?
+            .first()
+            .copied()
+            .ok_or("BuildHeader 근처에 트램펄린을 둘 0xcc 여유 공간이 없습니다.")?,
+    };
+    let free = own.is_some() || ctx.data[tail..tail_end].iter().all(|&b| b == 0);
+    if !free || tail + info.len() > tail_end {
+        return Err("__DATA_CONST 끝에 패치 정보를 둘 여유 공간이 없습니다.".into());
+    }
+    let va = |off: usize| a64_va(ctx, off).map(|v| v as i64);
+    let rel = i32::try_from(va(tramp)? - va(call_site + 5)?).map_err(|_| "패치 정보 CALL 변위 범위 초과".to_string())?;
+    let mut call = vec![0xe8];
+    call.extend_from_slice(&rel.to_le_bytes());
+    Ok(vec![
+        ByteEdit { offset: tail, payload: info },
+        ByteEdit { offset: tramp, payload: x86_info_tramp(ctx, tramp, tail, info_len, concat3)? },
+        ByteEdit { offset: call_site, payload: call },
+    ])
+}
+
 fn resolve_patch_info(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
     match ctx.arch {
         Arch::X86_64 => {
@@ -3731,20 +4051,32 @@ fn resolve_patch_info(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
             let call_site = find_build_header_call_x86(ctx)?;
             let (concat3_start, _) = ctx.get_func("runtime.concatstring3")?;
             let own = patch_info_cave_x86(ctx)?;
-            let (cave_offset, limit) = pick_cave_x86(
-                ctx,
-                CavePart::Info,
-                own,
-                &[
-                    banner_cave_x86(ctx).ok().flatten(),
-                    task_log_cave_x86(ctx).ok().flatten(),
-                ],
-            )?;
-
             let info = format!("\n\n{}", patch_info_text(ctx)).into_bytes();
+            let info_len = info.len();
+
+            // 본문과 트램펄린을 한 동굴에 두는 배치. 그만한 자리가 없는 macOS Intel 은 둘을 나눠 둔다.
+            let const_tail = macho_const_tail(ctx);
+            let split_own = own.filter(|&(cave, _)| const_tail.is_some_and(|(s, _)| s == cave + CAVE_INFO_OFF));
+            let joined = if split_own.is_some() {
+                Err(String::new())
+            } else {
+                pick_cave_x86(
+                    ctx,
+                    CavePart::Info,
+                    own,
+                    &[
+                        banner_cave_x86(ctx).ok().flatten(),
+                        task_log_cave_x86(ctx).ok().flatten(),
+                    ],
+                )
+            };
+            let (cave_offset, limit) = match (joined, const_tail) {
+                (Ok(c), _) => c,
+                (Err(_), Some(tail)) => return resolve_patch_info_split_x86(ctx, call_site, concat3_start, info, tail, split_own),
+                (Err(e), None) => return Err(e),
+            };
 
             let info_va = cave_offset + CAVE_INFO_OFF;
-            let info_len = info.len();
             let tramp_va = (info_va + info_len + 15) & !15;
 
             // 트램펄린 루틴 생성:
@@ -3757,19 +4089,7 @@ fn resolve_patch_info(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
             // morestack 경로의 레지스터 인자 스필(SP+8~)이 트램펄린의 리턴 주소를 덮어쓴다.
             // tail jmp 면 BuildHeader 가 concatstring3 를 직접 호출한 것과 동일한 프레임이 된다
             // (BuildHeader 의 outgoing 인자 영역은 7워드 스필을 충분히 수용함).
-            let mut tramp = Vec::new();
-            let pc = tramp_va + 7;
-            let disp = (info_va as i64) - (pc as i64);
-            tramp.extend_from_slice(&[0x4c, 0x8d, 0x05]);
-            tramp.extend_from_slice(&(disp as i32).to_le_bytes());
-
-            tramp.extend_from_slice(&[0x41, 0xb9]);
-            tramp.extend_from_slice(&(info_len as u32).to_le_bytes());
-
-            let pc = tramp_va + tramp.len() + 5;
-            let rel_c3 = (concat3_start as i64) - (pc as i64);
-            tramp.push(0xe9);
-            tramp.extend_from_slice(&(rel_c3 as i32).to_le_bytes());
+            let mut tramp = x86_info_tramp(ctx, tramp_va, info_va, info_len, concat3_start)?;
 
             if tramp_va + tramp.len() > limit {
                 return Err("패치 정보 문자열이 0xcc 여유 공간을 초과합니다.".into());
@@ -3811,12 +4131,23 @@ fn resolve_patch_info(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
 //
 // 구형 핸들러(handlers.(*RunCommandHandler).runTaskListeners.func7)는 LogProgress 직전에
 // handlers.truncateTaskLogOutput(output, 0x40000) 로 256KB 상한을 적용하지만,
-// 신형 CLI 경로(tools.(*runningCommand).waitInBackground.func1, 1.5.31+ 는 taskLogWriter.flush)는
-// 매 1초마다 누적 출력 전체를 goutils.ToValidUTF8StringWithReplacement 로 복사·치환하고 LogProgress(..., overwrite=true) 로
+// 1.5.30 까지의 신형 CLI 경로(tools.(*runningCommand).waitInBackground.func1)는 매 1초마다
+// 누적 출력 전체를 goutils.ToValidUTF8StringWithReplacement 로 복사·치환하고 LogProgress(..., overwrite=true) 로
 // tasks/task-<step>.log 전체를 덮어써 CPU/GC 폭주와 SSD O(N²) 쓰기 증폭을 유발한다.
 // 그 ToValidUTF8StringWithReplacement 호출을 꼬리 분기 트램펄린으로 교체해
 // handlers.truncateTaskLogOutput(output, 256KB) 를 호출한다(심볼이 없는 미래 버전은 꼬리 256KB 슬라이스 후
 // ToValidUTF8StringWithReplacement 로 꼬리 분기하는 폴백 트램펄린을 사용한다).
+//
+// 1.5.31 부터는 agy 가 taskLogWriter.flush 로 새로 나온 조각만 뒤에 붙인다(첫 쓰기만 overwrite). 여기에 상한을
+// 걸면 조각마다 256KB 를 넘는 부분이 로그에서 사라지기만 한다(1.6.0 에서 30MB 출력 중 8MB 만 남음, CPU 는 같음).
+
+/// 이 버전에는 task-log-cap 이 필요 없다는 사유. 실패가 아니므로 직접 지정했어도 중단하지 않는다.
+const TASK_LOG_UNNEEDED: &str = "이 agy 는 새로 나온 로그만 뒤에 붙입니다 (1.5.31+). 상한을 걸면 로그만 잘립니다";
+
+/// 태스크 로그를 매번 전체 덮어쓰지 않고 뒤에 붙이는 버전인지
+fn task_log_appends(ctx: &BinaryContext) -> bool {
+    ["tools.(*taskLogWriter).flush", "core.(*taskLogWriter).flush"].iter().any(|&s| ctx.funcs.contains_key(s))
+}
 
 const X86_TASK_LOG_FALLBACK_MID: [u8; 14] = [
     0x48, 0x39, 0xcb, // cmp %rcx, %rbx (len <= max?)
@@ -3889,22 +4220,20 @@ fn decode_a64_task_log_tramp(
 }
 
 /// 백그라운드 태스크 로그 경로 내부의 `ToValidUTF8StringWithReplacement` (또는 이미 패치된 트램펄린) 호출 위치.
-/// 1.5.30 까지는 waitInBackground.func1 이, 1.5.31+ 에서는 로그 버퍼를 flush 하는
-/// taskLogWriter.flush 가 같은 호출을 갖는다.
+/// 뒤에 붙이는 방식의 코드를 잘못 고르지 않도록 피호출 함수로 내려가지 않는다.
 fn find_task_log_call(ctx: &BinaryContext) -> Result<usize, String> {
-    const WAIT_SYMBOLS: [&str; 2] = [
-        "tools.(*runningCommand).waitInBackground.func1",
-        "tools.(*taskLogWriter).flush",
-    ];
+    const WAIT_SYMBOL: &str = "tools.(*runningCommand).waitInBackground.func1";
+    if task_log_appends(ctx) {
+        return Err(TASK_LOG_UNNEEDED.into());
+    }
     let (tovalid, _) = ctx.get_func("goutils.ToValidUTF8StringWithReplacement")?;
     let trunc = ctx.get_func("handlers.truncateTaskLogOutput").ok().map(|(s, _)| s);
-    let need_memequal = !WAIT_SYMBOLS.iter().any(|&s| ctx.funcs.contains_key(s)) && ctx.pcln.is_some();
+    let need_memequal = !ctx.funcs.contains_key(WAIT_SYMBOL) && ctx.pcln.is_some();
 
-    ctx.resolve_in_funcs_deep(
-        &WAIT_SYMBOLS,
+    ctx.resolve_in_funcs(
+        &[WAIT_SYMBOL],
         "oneharness/internal/tools/run_command.go",
         "백그라운드 태스크 로그 ToValidUTF8StringWithReplacement 호출",
-        2,
         |start, end| match ctx.arch {
             Arch::X86_64 => {
                 if need_memequal
@@ -3932,7 +4261,7 @@ fn find_task_log_call(ctx: &BinaryContext) -> Result<usize, String> {
                 (start..end.saturating_sub(3))
                     .step_by(4)
                     .filter(|&p| {
-                        ctx.a64_bl_target_off(p).is_some_and(|dest| {
+                        ctx.a64_bl_target_off(p).map(|t| a64_through_veneer(ctx, t)).is_some_and(|dest| {
                             dest == tovalid || decode_a64_task_log_tramp(ctx, dest, tovalid, trunc).is_some()
                         })
                     })
@@ -3990,13 +4319,9 @@ fn resolve_task_log_cap_a64(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String
     };
     assert!(tramp.len() <= CAVE_INFO_OFF - CAVE_TASK_LOG_OFF);
 
-    Ok(vec![
-        ByteEdit { offset: tramp_off, payload: tramp },
-        ByteEdit {
-            offset: call_off,
-            payload: words(&[a64::bl(a64_va(ctx, call_off)?, tramp_va)?]),
-        },
-    ])
+    let mut edits = vec![ByteEdit { offset: tramp_off, payload: tramp }];
+    edits.extend(a64_call_cave(ctx, call_off, tramp_off, cave, 0)?);
+    Ok(edits)
 }
 
 fn resolve_task_log_cap(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
@@ -4115,8 +4440,8 @@ const PATCH_REGISTRY: &[PatchSpec] = &[
     PatchSpec {
         id: "task-log-cap",
         title: "백그라운드 태스크 로그 상한 적용 (Task Log Cap)",
-        description: "백그라운드 run_command 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용",
-        symbol: "tools.(*runningCommand).waitInBackground.func1 / tools.(*taskLogWriter).flush",
+        description: "백그라운드 run_command 출력이 커질 때 매초 전체 덮어쓰기(O(N²))·UTF-8 복사·GC 폭주를 막도록 태스크 로그 상한(256KB) 적용 (agy 1.5.30 이하만, 1.5.31+ 는 필요 없음)",
+        symbol: "tools.(*runningCommand).waitInBackground.func1",
         default_on: true,
         resolver: resolve_task_log_cap,
     },
@@ -4850,7 +5175,9 @@ fn validate_code_theme(ctx: &BinaryContext, raw: &str) -> Result<String, String>
 
 fn validate_model_id(ctx: &BinaryContext, raw: &str) -> Result<String, String> {
     let model = parse_model_id(raw)?;
-    find_model_id_offset(ctx, &model)?;
+    for ti in 0..TIERS.len() {
+        place_model_id(ctx, ti, &model)?;
+    }
     Ok(model)
 }
 
@@ -5858,6 +6185,8 @@ fn soft_patch_ids(
 struct ResolvedPatches<'a> {
     applied: Vec<(&'a PatchSpec, Vec<ByteEdit>)>,
     skipped: Vec<(&'a PatchSpec, String)>,
+    /// 이 버전에는 필요 없어서 적용하지 않은 패치 (실패 아님)
+    unneeded: Vec<(&'a PatchSpec, String)>,
 }
 
 /// 패치들을 실제로 해석한다. `soft_ids` 에 든 패치가 실패하면 `skipped` 로 모으고 계속하며,
@@ -5870,6 +6199,7 @@ fn resolve_patches<'a>(
 ) -> Result<ResolvedPatches<'a>, String> {
     let mut applied = Vec::new();
     let mut skipped = Vec::new();
+    let mut unneeded = Vec::new();
     let info_spec = patches.iter().copied().find(|p| p.id == "patch-info");
 
     for &spec in patches {
@@ -5878,6 +6208,7 @@ fn resolve_patches<'a>(
         }
         match (spec.resolver)(ctx) {
             Ok(edits) => applied.push((spec, edits)),
+            Err(e) if e == TASK_LOG_UNNEEDED => unneeded.push((spec, e)),
             Err(e) if soft_ids.contains(spec.id) => skipped.push((spec, e)),
             Err(e) => return Err(format!("[{}] {e}", spec.id)),
         }
@@ -5907,7 +6238,7 @@ fn resolve_patches<'a>(
     };
     applied.sort_by_key(|(spec, _)| order(spec));
     skipped.sort_by_key(|(spec, _)| order(spec));
-    Ok(ResolvedPatches { applied, skipped })
+    Ok(ResolvedPatches { applied, skipped, unneeded })
 }
 
 fn build_patched_binary(
@@ -5929,6 +6260,9 @@ fn build_patched_binary(
     let resolved = resolve_patches(ctx, patches, soft_ids)?;
     for (spec, reason) in &resolved.skipped {
         println!("[!] [{}] 패치를 건너뜀: {reason}", spec.id);
+    }
+    for (spec, reason) in &resolved.unneeded {
+        println!("[*] [{}] 필요 없음: {reason}", spec.id);
     }
     if resolved.applied.is_empty() && !patches.is_empty() {
         return Err("선택한 패치를 하나도 적용할 수 없습니다.".into());
@@ -6051,10 +6385,13 @@ fn report_patches(
     for (spec, reason) in &resolved.skipped {
         println!("    - [{}] 건너뜀: {reason}", spec.id);
     }
+    for (spec, reason) in &resolved.unneeded {
+        println!("    - [{}] 필요 없음: {reason}", spec.id);
+    }
     println!(
         "[*] 적용 가능 {}/{}",
         resolved.applied.len(),
-        patches.len()
+        patches.len() - resolved.unneeded.len()
     );
     if !doctor && resolved.applied.is_empty() && !patches.is_empty() {
         return Err("선택한 패치를 하나도 적용할 수 없습니다.".into());
@@ -6554,6 +6891,75 @@ mod tests {
 
         // 바이너리에 없는 모델은 거부
         assert!(resolve_flash_tier(&tier_ctx(&original, fn_start, fn_end, ["gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-4-hydrogen-low"])).is_err());
+    }
+
+    #[test]
+    fn x86_server_only_models_are_written_into_function_padding() {
+        let branch = |tier: u8, field: u8| -> Vec<u8> {
+            let mut v = vec![0x83, 0xfb, tier, 0x75, 0x2b, 0x48, 0x85, 0xc0, 0x74, 0x0a];
+            v.extend([0x48, 0x8b, 0x50, field, 0x48, 0x8b, 0x70, field + 8]);
+            v.extend([0xeb, 0x04, 0x31, 0xf6, 0x31, 0xd2, 0x48, 0x85, 0xf6, 0x74, 0x4a]);
+            v.extend([0x48, 0x8b, 0x02, 0x48, 0x8b, 0x5a, 0x08, 0x31, 0xc9, 0x31, 0xff, 0xc9, 0xc3]);
+            v
+        };
+        let code: Vec<u8> = [(2u8, 0x08u8), (3, 0x20), (4, 0x38)].iter().flat_map(|&(t, f)| branch(t, f)).collect();
+        let (fn_start, fn_end) = (1024usize, 1024 + code.len());
+        let mut original = vec![0x90u8; 4096];
+        original[fn_start..fn_end].copy_from_slice(&code);
+        for (s, e) in [(1000, 1024), (1250, 1280), (1509, 1536), (1800, 1824)] {
+            original[s..e].fill(0xcc); // 쓸 수 있는 자리 (가까운 순: 1000, 1250, 1509, 1800)
+        }
+        original[900..920].fill(0xcc); // 짧고 정렬도 안 맞음
+        original[1330..1354].fill(0xcc); // 길이는 되지만 함수 시작에 맞닿지 않음
+        original[1600..1664].fill(0xcc); // 32바이트 이상은 banner 등의 몫
+        let strings = b"gemini-4-carbon-highgemini-4-neon-mediumgemini-4-hydrogen-low";
+        original[3000..3000 + strings.len()].copy_from_slice(strings); // 코드 섹션 밖 (.rodata)
+        let ctx_of = |buf: &'static [u8], models: [&str; 3]| {
+            let mut ctx = tier_ctx(buf, fn_start, fn_end, models);
+            ctx.text_section = Some((0, 2048));
+            ctx
+        };
+        let pin = |buf: &[u8], models: [&str; 3]| -> Vec<u8> {
+            let ctx = ctx_of(buf.to_vec().leak(), models);
+            let edits: Vec<ByteEdit> = (0..3).flat_map(|ti| resolve_tier(&ctx, ti).unwrap()).collect();
+            let mut out = buf.to_vec();
+            apply(&mut out, edits);
+            out
+        };
+        let slots = |buf: &[u8]| [0, 1, 2].map(|ti| injected_tier_str(&ctx_of(buf.to_vec().leak(), TIERS.map(|t| t.default_model)), ti).map(|(o, _)| o));
+        let query = |buf: &[u8]| tier_query_line(&ctx_of(buf.to_vec().leak(), TIERS.map(|t| t.default_model)));
+
+        assert!(SERVER_ONLY_MODEL_IDS.iter().all(|m| m.len() <= TIER_SLOT_LEN && KNOWN_MODEL_IDS.contains(m)));
+        let ctx = ctx_of(original.clone().leak(), TIERS.map(|t| t.default_model));
+        assert_eq!(free_tier_slots_x86(&ctx), Ok(vec![1000, 1250, 1509, 1800]));
+        assert_eq!(available_model_ids(&ctx)[1..5], *SERVER_ONLY_MODEL_IDS);
+
+        // 세 티어에 같은 모델을 골라도 자리를 따로 쓴다 (한 티어를 바꿔도 다른 티어가 그대로이도록)
+        let same = pin(&original, ["gemini-helium-high"; 3]);
+        assert_eq!(slots(&same), [Some(1000), Some(1250), Some(1509)]);
+        assert_eq!(query(&same), "pro=gemini-helium-high,flash=gemini-helium-high,flash_lite=gemini-helium-high");
+        assert_eq!(pin(&same, ["gemini-helium-high"; 3]), same);
+
+        // 길이가 다른 모델로 바꾸면 같은 자리에 쓰고 남는 꼬리는 0xcc 로 되돌린다
+        let mixed = pin(&pin(&original, ["gemini-helium-medium"; 3]), ["gemini-helium-low", "gemini-4-neon-medium", "gemini-helium-high"]);
+        assert_eq!(slots(&mixed), [Some(1000), None, Some(1509)]);
+        assert_eq!(&mixed[1000..1024], b"gemini-helium-low\xcc\xcc\xcc\xcc\xcc\xcc\xcc");
+        assert!(mixed[1250..1280].iter().all(|&b| b == 0xcc));
+        assert_eq!(query(&mixed), "pro=gemini-helium-low,flash=gemini-4-neon-medium,flash_lite=gemini-helium-high");
+
+        // 원래 있던 모델로 되돌리면 처음부터 그 모델로 패치한 것과 같다
+        let defaults = TIERS.map(|t| t.default_model);
+        assert_eq!(pin(&mixed, defaults), pin(&original, defaults));
+
+        // 확인하지 않은 ID(오타)는 써 넣지 않고, 빈 자리가 없으면 알린다
+        assert!(validate_model_id(&ctx, "gemini-helium-high").is_ok());
+        assert!(validate_model_id(&ctx, "gemini-helum-high").is_err());
+        let mut full = original.clone();
+        full[1000..1024].fill(0x90);
+        full[1250..1280].fill(0x90);
+        let ctx = ctx_of(full.leak(), ["gemini-helium-high"; 3]);
+        assert!(resolve_tier(&ctx, 2).unwrap_err().contains("여유 공간"));
+        assert!(!available_model_ids(&ctx).contains(&"gemini-helium-high"));
     }
 
     #[test]
@@ -7552,6 +7958,40 @@ mod tests {
         let a64 = a64_ctx(&buf, &funcs, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME);
         assert_eq!(detect_patched_tier(&a64, 0).as_deref(), Some("gemini-4-carbon-low"));
         assert_eq!(detect_patched_tier(&a64, 2).as_deref(), Some("gemini-4-neon-medium"));
+
+        // 바이너리에 없는 Helium: macOS 는 __TEXT 끝 공용 동굴 뒤에 써 넣고, Linux ARM64 는 자리가 없다고 알린다
+        let mut base = original.clone();
+        base[0..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+        base[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds
+        base[32..36].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        base[36..40].copy_from_slice(&152u32.to_le_bytes());
+        base[40..47].copy_from_slice(b"__TEXT\0");
+        base[80..88].copy_from_slice(&0x3000u64.to_le_bytes()); // filesize
+        base[96..100].copy_from_slice(&1u32.to_le_bytes()); // nsects
+        base[144..152].copy_from_slice(&0xf00u64.to_le_bytes()); // 섹션 크기 (0x100..0x1000 → 동굴 0x1000)
+        base[152..156].copy_from_slice(&0x100u32.to_le_bytes());
+        let pin = |buf: &[u8], format: Format, models: [&str; 3]| -> Result<Vec<u8>, String> {
+            let mut ctx = a64_ctx(buf, &funcs, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME);
+            ctx.format = format;
+            ctx.segments = vec![(0, 0, 0x3000)];
+            ctx.tier_models = models.map(str::to_string);
+            let mut out = buf.to_vec();
+            for ti in 0..3 {
+                apply(&mut out, resolve_tier(&ctx, ti)?);
+            }
+            Ok(out)
+        };
+        let helium = ["gemini-helium-medium", "gemini-helium-low", "gemini-helium-low"];
+        let pinned = pin(&base, Format::MachO64, helium).unwrap();
+        for (ti, m) in helium.iter().enumerate() {
+            let slot = 0x1000 + CAVE_MIN + ti * TIER_SLOT_LEN;
+            assert_eq!(&pinned[slot..slot + m.len()], m.as_bytes());
+            assert_eq!(detect_patched_tier(&a64_ctx(&pinned, &funcs, 0, "vs"), ti).as_deref(), Some(*m));
+        }
+        assert_eq!(pin(&pinned, Format::MachO64, helium).unwrap(), pinned);
+        assert_eq!(pin(&pinned, Format::MachO64, defaults).unwrap(), pin(&base, Format::MachO64, defaults).unwrap());
+        assert!(pin(&base, Format::Elf64, helium).unwrap_err().contains("Linux ARM64"));
+        assert!(pin(&base, Format::Elf64, defaults).is_ok());
     }
 
     #[test]
@@ -7966,13 +8406,10 @@ mod tests {
             return;
         };
         let base = home.join(".local/share/mise/installs/agy");
-        for ver in [
-            "1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14", "1.5.23", "1.5.25", "1.5.27",
-            "1.5.28", "1.5.30", "1.5.31",
-        ] {
+        let check = |ver: &str| {
             let orig_path = base.join(ver).join("antigravity.orig");
             if !orig_path.exists() {
-                continue;
+                return;
             }
             let mmap = MmapFile::open(&orig_path).unwrap_or_else(|e| panic!("{ver} 열기 실패: {e}"));
             let mut buf = mmap.as_slice().to_vec();
@@ -8020,12 +8457,23 @@ mod tests {
                 let mut all_edits = Vec::new();
                 let mut recorded = Vec::new();
                 for spec in PATCH_REGISTRY {
-                    if spec.id == "task-log-cap"
-                        && !run_ctx
-                            .funcs
-                            .contains_key("tools.(*runningCommand).waitInBackground.func1")
-                    {
-                        continue;
+                    if spec.id == "task-log-cap" {
+                        // 1.5.31+ 는 로그를 뒤에 붙이므로 상한을 걸면 안 된다
+                        let nums: Vec<u32> = ver.split('.').map(|n| n.parse().unwrap()).collect();
+                        assert_eq!(task_log_appends(&run_ctx), nums >= vec![1, 5, 31], "{ver}");
+                        if task_log_appends(&run_ctx) {
+                            assert_eq!(resolve_task_log_cap(&run_ctx).err().as_deref(), Some(TASK_LOG_UNNEEDED), "{ver}");
+                            continue;
+                        }
+                        if !run_ctx.funcs.contains_key("tools.(*runningCommand).waitInBackground.func1") {
+                            continue;
+                        }
+                        // 이 호출의 결과는 overwrite=true 상수(mov $1,%r8d)와 함께 LogProgress 로 간다
+                        let call = find_task_log_call(&run_ctx).unwrap_or_else(|e| panic!("{ver} [task-log-cap]: {e}"));
+                        assert!(
+                            buf[call..call + 64].windows(6).any(|w| w == [0x41, 0xb8, 0x01, 0x00, 0x00, 0x00]),
+                            "{ver} [task-log-cap] 전체 덮어쓰기가 아님"
+                        );
                     }
                     if fallback_model.is_none() {
                         if let Some(ti) = tier_index(spec.id) {
@@ -8049,22 +8497,6 @@ mod tests {
                     assert_eq!(a, b, "{ver} [{}] 심볼 경로와 filetab 폴백 오프셋이 다름", spec.id);
                     recorded.push((spec.id, a));
                     all_edits.extend(edits);
-                }
-                // 1.5.31+: flush 헬퍼 이름을 모르더라도 waitInBackground.func1 의 직접 피호출
-                // 그래프에서 같은 ToValidUTF8 호출을 찾아야 한다 (P1 call-graph 폴백).
-                if ver == "1.5.31" {
-                    let mut deep_ctx = BinaryContext::parse(&buf).unwrap();
-                    deep_ctx.tier_models = final_tiers.clone();
-                    deep_ctx.funcs.remove("tools.(*taskLogWriter).flush");
-                    let deep = resolve_task_log_cap(&deep_ctx)
-                        .unwrap_or_else(|e| panic!("{ver} [task-log-cap] call-graph 폴백 실패: {e}"));
-                    let deep_offs: Vec<usize> = deep.iter().map(|e| e.offset).collect();
-                    let named = recorded
-                        .iter()
-                        .find(|(id, _)| *id == "task-log-cap")
-                        .map(|(_, offsets)| offsets.clone())
-                        .unwrap();
-                    assert_eq!(deep_offs, named, "{ver} [task-log-cap] call-graph 폴백 오프셋 불일치");
                 }
                 apply(&mut buf, all_edits);
                 (recorded, final_tiers)
@@ -8090,7 +8522,54 @@ mod tests {
                 apply(&mut buf, all_re_edits);
             }
             assert_eq!(buf, once, "{ver} 전체 패치 재적용 결과가 1회차와 바이트 단위로 같아야 함");
-        }
+
+            // 3) 바이너리에 없는 Helium 을 세 티어에 써 넣고, 원래 있던 모델로 되돌리면 흔적이 남지 않는지
+            let helium = ["gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"].map(str::to_string);
+            let repin = |buf: &mut Vec<u8>, models: &[String; 3]| {
+                let mut ctx = BinaryContext::parse(buf).unwrap();
+                ctx.tier_models = models.clone();
+                let edits: Vec<ByteEdit> = (0..3)
+                    .flat_map(|ti| resolve_tier(&ctx, ti).unwrap_or_else(|e| panic!("{ver} 티어 {ti} {}: {e}", models[ti])))
+                    .collect();
+                apply(buf, edits);
+            };
+            let native = {
+                let ctx = BinaryContext::parse(&buf).unwrap();
+                assert!(SERVER_ONLY_MODEL_IDS.iter().all(|m| available_model_ids(&ctx).contains(m)), "{ver} Helium 후보 누락");
+                [0, 1, 2].map(|ti| detect_patched_tier(&ctx, ti))
+            };
+            repin(&mut buf, &helium);
+            {
+                let ctx = BinaryContext::parse(&buf).unwrap();
+                assert_eq!([0, 1, 2].map(|ti| detect_patched_tier(&ctx, ti).unwrap()), helium, "{ver}");
+                let slots = [0, 1, 2].map(|ti| injected_tier_str(&ctx, ti).expect("써 넣은 자리").0);
+                for (ti, &s) in slots.iter().enumerate() {
+                    assert!(once[s..s + TIER_SLOT_LEN].iter().all(|&b| b == 0xcc), "{ver} 티어 {ti}: 빈 자리가 아님");
+                }
+            }
+            let pinned = buf.clone();
+            repin(&mut buf, &helium);
+            assert!(buf == pinned, "{ver} Helium 재패치 결과가 달라짐");
+            if let [Some(a), Some(b), Some(c)] = native {
+                repin(&mut buf, &[a, b, c]);
+                assert!(buf == once, "{ver} 원래 있던 모델로 되돌린 결과가 달라짐");
+            }
+        };
+        // 버전마다 수백 MB 를 읽으므로 한 번에 4개씩만 나란히 돈다
+        const VERSIONS: [&str; 14] = [
+            "1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14", "1.5.23", "1.5.25", "1.5.27", "1.5.28", "1.5.30",
+            "1.5.31", "1.5.32", "1.6.0",
+        ];
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some(ver) = VERSIONS.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        check(ver);
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -8219,6 +8698,18 @@ mod tests {
             assert_eq!(b, expected, "적용 순서와 상관없이 동일한 동굴 배치가 되어야 함");
         }
 
+        // 뒤에 붙이는 버전(1.5.31+ tools, 1.6.1+ core)은 직접 지정해도 실패가 아니라 "필요 없음"이고 나머지는 적용한다
+        for flush in ["tools.(*taskLogWriter).flush", "core.(*taskLogWriter).flush"] {
+            let mut ctx = tier_ctx(&base, 0, 0, TIERS.map(|t| t.default_model));
+            ctx.funcs = funcs_primary.iter().map(|&(n, s, e)| (n, (s, e))).collect();
+            ctx.funcs.insert(flush, (1300, 1400));
+            let specs: Vec<&PatchSpec> = PATCH_REGISTRY.iter().filter(|p| ["task-log-cap", "banner"].contains(&p.id)).collect();
+            let r = resolve_patches(&mut ctx, &specs, &HashSet::new()).expect("필요 없는 패치는 중단시키지 않는다");
+            assert_eq!(r.applied.iter().map(|(s, _)| s.id).collect::<Vec<_>>(), ["banner"]);
+            assert_eq!(r.unneeded.iter().map(|(s, _)| s.id).collect::<Vec<_>>(), ["task-log-cap"]);
+            assert!(r.skipped.is_empty());
+        }
+
         // 2) 폴백 경로(truncateTaskLogOutput 심볼 부재): 꼬리 256KB 클램프 후 ToValidUTF8 꼬리 분기
         let funcs_fallback = &funcs_primary[..funcs_primary.len() - 1];
         let mut fb = base.clone();
@@ -8254,6 +8745,192 @@ mod tests {
             }
             assert_eq!(b, sp_expected, "분할 동굴에서도 순서 무관·멱등해야 함");
         }
+    }
+
+    /// 최소 Mach-O 64 헤더: 파일 `seg` 범위의 세그먼트 하나와 그 안의 `sect` 범위 섹션 하나
+    fn put_macho_segment(buf: &mut [u8], name: &[u8], seg: std::ops::Range<usize>, sect: std::ops::Range<usize>) {
+        let size = (seg.len() as u64).to_le_bytes();
+        buf[0..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds
+        buf[32..36].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        buf[36..40].copy_from_slice(&152u32.to_le_bytes()); // 72 + 80
+        buf[40..40 + name.len()].copy_from_slice(name);
+        buf[64..72].copy_from_slice(&size); // vmsize
+        buf[72..80].copy_from_slice(&(seg.start as u64).to_le_bytes()); // fileoff
+        buf[80..88].copy_from_slice(&size); // filesize
+        buf[96..100].copy_from_slice(&1u32.to_le_bytes()); // nsects
+        buf[144..152].copy_from_slice(&(sect.len() as u64).to_le_bytes());
+        buf[152..156].copy_from_slice(&(sect.start as u32).to_le_bytes());
+    }
+
+    #[test]
+    fn a64_banner_fmt_site_patches_and_repatches() {
+        // agy 1.5.30+ macOS ARM64: `fmt.Sprintf("%s%s", brand, version)` 의 포맷 참조 세 명령만 바꾼다
+        let mut base = vec![0u8; 0x4000];
+        put_macho_segment(&mut base, b"__TEXT\0", 0..0x4000, 0x100..0x2000);
+        let (fmt_str, sprintf, cave) = (0x1800usize, 0x600usize, 0x2000usize);
+        base[fmt_str..fmt_str + 4].copy_from_slice(b"%s%s");
+        let call_seq = |at: usize, len_insn: u32, argc_insn: u32| {
+            [
+                a64::adrp(0, at, fmt_str).unwrap(),
+                a64::add_imm(0, 0, fmt_str & 0xfff),
+                len_insn,
+                0x9140_07e2, // add x2, sp, #1, lsl #12
+                0x910b_e042, // add x2, x2, #0x2f8
+                argc_insn,
+                0xaa03_03e4, // mov x4, x3
+                a64::bl(at + 28, sprintf).unwrap(),
+            ]
+        };
+        let (decoy, site) = (0x240usize, 0x280usize);
+        put_words(&mut base, decoy, &call_seq(decoy, 0xb240_0be1, 0xb27f_03e3)); // 길이 7 포맷
+        put_words(&mut base, site, &call_seq(site, 0xb27e_03e1, 0xb27f_03e3)); // orr x1,xzr,#4; orr x3,xzr,#2
+        let funcs = [("render.BannerWithInfo", 0x200, 0x400), ("fmt.Sprintf", sprintf, sprintf + 0x40)];
+        let patch = |buf: &[u8]| -> Result<Vec<u8>, String> {
+            let mut out = buf.to_vec();
+            apply(&mut out, resolve_banner(&a64_ctx(buf, &funcs, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME))?);
+            Ok(out)
+        };
+
+        let once = patch(&base).unwrap();
+        let fmt = format!("%s%s (patch v{})", env!("CARGO_PKG_VERSION"));
+        assert_eq!(&once[cave..cave + fmt.len()], fmt.as_bytes());
+        assert_eq!(a64::adrp_target(word(&once, site), site) + a64::add_imm12(word(&once, site + 4)), cave);
+        assert_eq!(word(&once, site + 8), a64::movz(1, fmt.len() as u32));
+        assert!((0..once.len())
+            .filter(|&i| once[i] != base[i])
+            .all(|i| (site..site + 12).contains(&i) || (cave..cave + fmt.len()).contains(&i)));
+        assert_eq!(patch(&once).unwrap(), once);
+
+        // 인자가 2개가 아니면 제품명/버전을 잇는 자리가 아니다
+        let mut other = base.clone();
+        put_words(&mut other, site, &call_seq(site, 0xb27e_03e1, 0xb240_03e3)); // orr x3,xzr,#1
+        assert!(patch(&other).is_err());
+    }
+
+    #[test]
+    fn a64_far_cave_calls_go_through_padding_veneers() {
+        // agy 1.6.0+ macOS ARM64 처럼 __TEXT 끝 동굴이 호출 자리에서 128MB 넘게 떨어진 배치 (코드 VA 0, 동굴 VA 256MB)
+        const FAR: usize = 0x1000_0000;
+        let mut base = vec![0u8; 0x4000];
+        put_macho_segment(&mut base, b"__TEXT\0", 0..0x4000, 0x400..0x2000);
+        let cave = 0x2000usize;
+        let (header, wait) = (0x400usize, 0x500usize);
+        let (concat2, concat3, tovalid, trunc) = (0x600usize, 0x640usize, 0x680usize, 0x6c0usize);
+        // ftab: 빈 자리로 착각하면 안 되는 것(끝이 되돌이 분기가 아님) 하나와 진짜 빈 자리 셋
+        let (not_gap, gaps) = (0x700usize, [0x740usize, 0x780, 0x7c0]);
+        let starts = [header, wait, concat2, concat3, tovalid, trunc, not_gap, gaps[0], gaps[1], gaps[2], 0x800];
+        let ftab = 0x1000usize;
+        for (i, s) in starts.iter().enumerate() {
+            put_words(&mut base, ftab + i * 8, &[*s as u32, 0x200]);
+        }
+        put_words(&mut base, not_gap + 0x30, &[0xd65f_03c0]); // ret 뒤의 0 은 상수일 수 있다
+        for g in gaps {
+            put_words(&mut base, g + 0x30, &[a64::b(g + 0x30, g).unwrap()]);
+        }
+        let info_call = header + 0x20;
+        put_words(&mut base, info_call - 12, &[0xb240_03e2, a64::adrp(1, info_call - 8, 0).unwrap(), a64::NOP]);
+        put_words(&mut base, info_call, &[a64::bl(info_call, concat2).unwrap()]);
+        let log_call = wait + 0x20;
+        put_words(&mut base, log_call, &[a64::bl(log_call, tovalid).unwrap()]);
+
+        let funcs = [
+            ("render.BuildHeader", header, header + 0x100),
+            ("tools.(*runningCommand).waitInBackground.func1", wait, wait + 0x100),
+            ("runtime.concatstring2", concat2, concat2 + 0x40),
+            ("runtime.concatstring3", concat3, concat3 + 0x40),
+            ("goutils.ToValidUTF8StringWithReplacement", tovalid, tovalid + 0x40),
+            ("handlers.truncateTaskLogOutput", trunc, trunc + 0x40),
+        ];
+        let patch = |buf: &[u8], resolvers: &[Resolver]| -> Vec<u8> {
+            let mut ctx = a64_ctx(buf, &funcs, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME);
+            ctx.segments = vec![(0, 0, cave), (cave, FAR, 0x2000)];
+            ctx.pcln = Some(PclnTab {
+                nfunc: starts.len() - 1,
+                go_text_off: 0,
+                funcname_base: 0x3000,
+                cu_base: 0x3000,
+                filetab_base: 0x3000,
+                pctab_base: 0x3000,
+                ftab_base: ftab,
+            });
+            let mut out = buf.to_vec();
+            for r in resolvers {
+                apply(&mut out, r(&ctx).unwrap());
+            }
+            out
+        };
+        let both: &[Resolver] = &[resolve_task_log_cap, resolve_patch_info];
+
+        let once = patch(&base, both);
+        let mut used = Vec::new();
+        for (call, tramp) in [(log_call, FAR + CAVE_TASK_LOG_OFF), (info_call, 0)] {
+            let veneer = a64::branch26_target(word(&once, call), call);
+            let dest = a64::adrp_target(word(&once, veneer), veneer) + a64::add_imm12(word(&once, veneer + 4));
+            assert_eq!(word(&once, veneer + 8), a64::BR_X16);
+            assert!((FAR..FAR + CAVE_MIN).contains(&dest));
+            assert!(tramp == 0 || dest == tramp);
+            used.push(veneer);
+        }
+        // 같은 원본에서 함께 계산해도 서로 다른 자리를 쓰고, `ret` 로 끝나는 함수 뒤는 고르지 않는다
+        assert_eq!(used, [gaps[0] + 0x34, gaps[1] + 0x34]);
+        assert_eq!(patch(&once, both), once);
+        // 나중에 patch-info 만 다시 걸어도 쓰던 징검다리를 그대로 쓴다
+        assert_eq!(patch(&once, &[resolve_patch_info]), once);
+    }
+
+    #[test]
+    fn x86_macho_patch_info_text_goes_to_data_const_tail() {
+        // macOS Intel 처럼 큰 0xcc 동굴이 없는 배치: 본문은 __DATA_CONST 여백, 트램펄린만 함수 사이 빈 자리
+        let (tail, seg_end) = (0x2810usize, 0x3000usize);
+        let mut base = vec![0u8; 0x3400];
+        put_macho_segment(&mut base, b"__DATA_CONST\0", 0x2000..seg_end, 0x2000..0x2805);
+        base[0x2000..0x2805].fill(0x11);
+        let bh = (0x400usize, 0x500usize);
+        let (concat2, concat3) = (0x600usize, 0x640usize);
+        let call = bh.0 + 0x31;
+        base[call - 17..call - 6].copy_from_slice(&[0x48, 0x89, 0xc7, 0x48, 0x89, 0xde, 0x31, 0xc0, 0x48, 0x8d, 0x1d]);
+        base[call] = 0xe8;
+        base[call + 1..call + 5].copy_from_slice(&((concat2 as i32) - (call as i32 + 5)).to_le_bytes());
+        let gap = 0x5e5usize; // 27바이트, 다음 함수(0x600)까지
+        base[gap..0x600].fill(0xcc);
+        let funcs = [
+            ("render.BuildHeader", bh.0, bh.1),
+            ("runtime.concatstring2", concat2, concat2 + 0x40),
+            ("runtime.concatstring3", concat3, concat3 + 0x40),
+        ];
+        // 데이터 세그먼트는 파일 오프셋과 가상주소의 차이가 코드와 다르다
+        const SLIDE: usize = 0x10_0000;
+        let patch = |buf: &[u8], selected: &[&'static str]| -> Result<Vec<u8>, String> {
+            let mut ctx = a64_ctx(buf, &funcs, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME);
+            ctx.arch = Arch::X86_64;
+            ctx.segments = vec![(0, 0, 0x2000), (0x2000, 0x2000 + SLIDE, 0x1400)];
+            ctx.text_section = Some((0x400, 0x2000));
+            ctx.selected_patches = selected.to_vec();
+            let mut out = buf.to_vec();
+            apply(&mut out, resolve_patch_info(&ctx)?);
+            Ok(out)
+        };
+
+        let full = patch(&base, &[]).unwrap();
+        assert!(full[tail..].starts_with(b"\n\n"));
+        assert_eq!((call as i64 + 5 + read_i32(&full, call + 1) as i64) as usize, gap);
+        assert_eq!((gap as i64 + 7 + read_i32(&full, gap + 3) as i64) as usize, tail + SLIDE);
+        assert_eq!((gap as i64 + 18 + read_i32(&full, gap + 14) as i64) as usize, concat3);
+        assert!((0..full.len()).filter(|&i| full[i] != base[i]).all(|i| {
+            (tail..seg_end).contains(&i) || (call..call + 5).contains(&i) || (gap..gap + 18).contains(&i)
+        }));
+        assert_eq!(patch(&full, &[]).unwrap(), full);
+
+        // 더 짧은 정보로 다시 걸면 옛 글자가 남지 않는다
+        let short = patch(&base, &["nodrip"]).unwrap();
+        assert_eq!(patch(&full, &["nodrip"]).unwrap(), short);
+        assert_eq!(patch(&short, &[]).unwrap(), full);
+
+        // 여백이 비어 있지 않으면 덮어쓰지 않는다
+        let mut busy = base.clone();
+        busy[seg_end - 1] = 1;
+        assert!(patch(&busy, &[]).is_err());
     }
 
     #[test]
