@@ -3819,8 +3819,8 @@ fn resolve_banner(ctx: &BinaryContext) -> Result<Vec<ByteEdit>, String> {
             // BannerWithInfo 패치: 빈 채널(≤1.5.30) 또는 "%s%s" 포맷(1.5.31+) 대신 패치 버전을 주입한다.
             // 패치된 형태도 받아 패치본을 다시 패치할 수 있게 한다 (두 저장 명령의 위치·길이와 분기 끝을 동적으로 유지).
             let bs = find_banner_site_x86(ctx)?;
-            // ≤1.5.30: "Antigravity CLI 1.5.7 (patch v0.3.3)" 의 괄호 안 문자열.
-            // 1.5.31+ : 제품명/버전을 잇는 포맷 자체를 "%s%s (patch v0.3.3)" 로 바꾼다.
+            // ≤1.5.30: "Antigravity CLI 1.5.7 (patch v0.3.4)" 의 괄호 안 문자열.
+            // 1.5.31+ : 제품명/버전을 잇는 포맷 자체를 "%s%s (patch v0.3.4)" 로 바꾼다.
             let chan = match bs.kind {
                 X86BannerKind::Channel => format!("patch v{}", env!("CARGO_PKG_VERSION")).into_bytes(),
                 X86BannerKind::Fmt => format!("%s%s (patch v{})", env!("CARGO_PKG_VERSION")).into_bytes(),
