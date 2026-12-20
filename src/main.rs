@@ -2419,11 +2419,16 @@ fn default_tier_models() -> [String; 3] {
 }
 /// 대화형 화면에서 -/+ 로 고르는 후보 (`agy models` 기준, 오케스트레이터 전용 모델 제외).
 /// invoke_subagent 에는 effort 인자가 없어 사고 수준은 ID 끝(-low/-medium/-high/-xhigh)으로 정해진다.
-/// 시작할 때 이 바이너리에 문자열로 들어 있는 것만 남긴다. 여기 없는 새 모델은 e 로 직접 입력한다.
+/// 시작할 때 이 바이너리에 문자열로 들어 있거나 써 넣을 수 있는 것(SERVER_ONLY_MODEL_IDS)만 남긴다.
+/// 여기 없는 새 모델은 e 로 직접 입력한다.
 const KNOWN_MODEL_IDS: &[&str] = &[
     "gemini-4-carbon-high",
     "gemini-4-carbon-medium",
     "gemini-4-carbon-low",
+    "gemini-helium-xhigh",
+    "gemini-helium-high",
+    "gemini-helium-medium",
+    "gemini-helium-low",
     "gemini-4-hydrogen-xhigh",
     "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-medium",
@@ -2446,6 +2451,15 @@ const KNOWN_MODEL_IDS: &[&str] = &[
     "gemini-3.8-flash-low",
 ];
 const MODEL_ID_EXAMPLES: &str = "gemini-4-carbon-high, gemini-4-neon-medium, gemini-4-hydrogen-low";
+
+/// 서버 목록(`agy models`)으로만 내려오고 바이너리에는 문자열이 없는 모델 ID (agy 1.6.1 기준).
+/// 가리킬 문자열이 없으므로 티어마다 빈 자리에 직접 써 넣는다. 오타까지 써 넣지 않도록 확인한 ID 만 둔다.
+const SERVER_ONLY_MODEL_IDS: &[&str] =
+    &["gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"];
+/// 써 넣을 자리 하나의 크기. Go 는 amd64 함수를 32바이트로 정렬하므로 함수 사이 0xcc 는 31바이트까지다.
+const TIER_SLOT_LEN: usize = 24;
+/// x86_64 에서 빈 자리를 찾을 modelIDForTier 앞뒤 범위
+const TIER_SLOT_WINDOW: usize = 64 * 1024;
 
 fn parse_model_id(raw: &str) -> Result<String, String> {
     let id = raw.trim().to_ascii_lowercase();
@@ -2494,27 +2508,132 @@ fn find_all<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = us
     })
 }
 
-/// 모델 ID 문자열이 들어 있는 위치.
+/// 모델 ID 문자열이 원래 들어 있는 위치.
 /// Go 문자열은 길이를 따로 들고 다니므로 다른 문자열 사이에 붙어 있어도 된다.
 fn find_model_id_offset(ctx: &BinaryContext, model: &str) -> Result<usize, String> {
     let (lo, hi) = model_id_search_range(ctx)?;
+    // 다른 티어가 써 넣은 사본을 가리키면 그 티어를 다시 패치할 때 내용이 바뀌므로 세지 않는다
+    let injected: Vec<(usize, usize)> = (0..TIERS.len()).filter_map(|ti| injected_tier_str(ctx, ti)).collect();
     // patch-info 가 주입한 요약 문자열에도 모델 ID 가 들어 있다. 그 사본은 ANSI 색상 코드에 둘러싸여
     // 있으므로, 원본 문자열(색상 코드가 앞에 없는 첫 위치)을 우선한다. 사본만 있으면 그것을 쓴다.
     let mut ansi_copy = None;
     for p in find_all(&ctx.data[lo..hi], model.as_bytes()) {
         let at = lo + p;
+        if injected.iter().any(|&(s, len)| (s..s + len).contains(&at)) {
+            continue;
+        }
         let decorated = ctx.data[at.saturating_sub(16)..at].contains(&0x1b);
         if !decorated {
             return Ok(at);
         }
         ansi_copy.get_or_insert(at);
     }
-    ansi_copy.ok_or_else(|| {
+    // 써 넣을 수 있는 모델은 patch-info 사본에 기대지 않는다 (patch-info 를 다시 패치하면 사라진다)
+    ansi_copy.filter(|_| !SERVER_ONLY_MODEL_IDS.contains(&model)).ok_or_else(|| {
         format!("바이너리에 '{model}' 모델 ID 문자열이 없어 쓸 수 없습니다 (예: {MODEL_ID_EXAMPLES})")
     })
 }
 
-/// KNOWN_MODEL_IDS 중 이 바이너리에 들어 있는 것 (순서 유지). 접두어마다 한 번만 훑는다.
+/// x86_64: modelIDForTier 근처의 함수 사이 0xcc 구간 중 아직 안 쓴 자리 (가까운 순).
+/// 32바이트 이상 구간은 banner / task-log-cap / patch-info 몫이라 고르지 않고, 그 패치들이 남긴 꼬리와
+/// 이미 패치한 티어 분기 안의 0xcc 도 뺀다. 모델과 상관없이 같은 목록이라 티어마다 순번으로 나눠 가진다.
+fn free_tier_slots_x86(ctx: &BinaryContext) -> Result<Vec<usize>, String> {
+    let (text_lo, text_hi) = ctx.text_section.ok_or("코드 섹션을 찾을 수 없습니다.")?;
+    let (fn_start, fn_end) = ctx.get_func("modelutils.modelIDForTier").or_else(|e| {
+        let (site, _, _) = find_tier_site_x86(ctx, TIERS[0].tier)?;
+        ctx.pcln
+            .and_then(|p| {
+                p.funcs_in_file(ctx.data, "cortex/modelutils/model_tier.go").into_iter().find(|&(s, e)| (s..e).contains(&site))
+            })
+            .ok_or(e)
+    })?;
+    let tails: Vec<usize> = [banner_cave_x86(ctx), patch_info_cave_x86(ctx), task_log_cave_x86(ctx)]
+        .into_iter()
+        .filter_map(|c| c.ok().flatten().map(|(_, content_end)| content_end))
+        .collect();
+    let lo = fn_start.saturating_sub(TIER_SLOT_WINDOW).max(text_lo);
+    let hi = (fn_end + TIER_SLOT_WINDOW).min(text_hi).min(ctx.data.len());
+    let mut slots = Vec::new();
+    let mut i = lo;
+    while i < hi {
+        if ctx.data[i] != 0xcc {
+            i += 1;
+            continue;
+        }
+        let e = cc_run_end(&ctx.data[..hi], i);
+        let aligned = ctx.off_to_va(e).is_some_and(|va| va % 32 == 0); // 다음 함수의 시작
+        if i > lo && (TIER_SLOT_LEN..32).contains(&(e - i)) && aligned && !(fn_start..fn_end).contains(&i) && !tails.contains(&i) {
+            slots.push(i);
+        }
+        i = e;
+    }
+    slots.sort_by_key(|&s| s.abs_diff(fn_start));
+    Ok(slots)
+}
+
+/// 티어 `ti` 의 모델 ID 를 써 넣을 자리 (TIER_SLOT_LEN 바이트). 이미 써 넣은 자리가 있으면 그대로 쓴다.
+fn tier_slot(ctx: &BinaryContext, ti: usize) -> Result<usize, String> {
+    if let Some((off, _)) = injected_tier_str(ctx, ti) {
+        return Ok(off);
+    }
+    match ctx.arch {
+        Arch::X86_64 => free_tier_slots_x86(ctx)?
+            .get(ti)
+            .copied()
+            .ok_or_else(|| "modelIDForTier 근처에 모델 ID 를 써 넣을 0xcc 여유 공간이 없습니다.".into()),
+        Arch::Arm64 => {
+            let off = tier_slot_a64(ctx, ti)?;
+            let free = ctx.data.get(off..off + TIER_SLOT_LEN).is_some_and(|s| s.iter().all(|&b| b == 0));
+            free.then_some(off).ok_or_else(|| "__TEXT 세그먼트 끝에 모델 ID 를 써 넣을 여유 공간이 없습니다.".into())
+        }
+    }
+}
+
+/// macOS ARM64: banner / task-log-cap / patch-info 가 나눠 쓰는 동굴 바로 뒤
+fn tier_slot_a64(ctx: &BinaryContext, ti: usize) -> Result<usize, String> {
+    if ctx.format != Format::MachO64 {
+        return Err("Linux ARM64 에는 모델 ID 를 써 넣을 여유 공간이 없습니다.".into());
+    }
+    let off = find_cave_a64(ctx)? + CAVE_MIN + ti * TIER_SLOT_LEN;
+    let in_segment = ctx.segments.iter().any(|&(s, _, size)| off >= s && off + TIER_SLOT_LEN <= s + size);
+    in_segment
+        .then_some(off)
+        .ok_or_else(|| "__TEXT 세그먼트 끝에 모델 ID 를 써 넣을 여유 공간이 없습니다.".into())
+}
+
+/// 티어 고정 패치가 써 넣은 모델 ID 문자열 (파일 위치, 길이). 원래 있던 문자열을 가리키면 None.
+fn injected_tier_str(ctx: &BinaryContext, ti: usize) -> Option<(usize, usize)> {
+    let (off, len) = patched_tier_str(ctx, ti)?;
+    let injected = match ctx.arch {
+        // Go 의 원래 문자열은 .rodata / __rodata 에 있다
+        Arch::X86_64 => ctx.text_section.is_some_and(|(lo, hi)| (lo..hi).contains(&off)),
+        Arch::Arm64 => tier_slot_a64(ctx, ti) == Ok(off),
+    };
+    injected.then_some((off, len))
+}
+
+/// 티어 `ti` 가 가리킬 모델 ID 문자열의 위치와, 그 문자열을 준비하는 데 필요한 쓰기.
+fn place_model_id(ctx: &BinaryContext, ti: usize, model: &str) -> Result<(usize, Option<ByteEdit>), String> {
+    let pad = match ctx.arch {
+        Arch::X86_64 => 0xcc,
+        Arch::Arm64 => 0x00,
+    };
+    let old = injected_tier_str(ctx, ti);
+    let missing = match find_model_id_offset(ctx, model) {
+        // 예전에 써 넣은 자리는 원래 패딩으로 되돌린다
+        Ok(off) => return Ok((off, old.map(|(offset, len)| ByteEdit { offset, payload: vec![pad; len] }))),
+        Err(e) => e,
+    };
+    if !SERVER_ONLY_MODEL_IDS.contains(&model) {
+        return Err(missing);
+    }
+    let offset = tier_slot(ctx, ti).map_err(|e| format!("바이너리에 '{model}' 모델 ID 문자열이 없고, {e}"))?;
+    let mut payload = model.as_bytes().to_vec();
+    payload.resize(payload.len().max(old.map_or(0, |(_, len)| len)), pad);
+    Ok((offset, Some(ByteEdit { offset, payload })))
+}
+
+/// KNOWN_MODEL_IDS 중 이 바이너리에 쓸 수 있는 것 (순서 유지). 접두어마다 한 번만 훑는다.
 fn available_model_ids(ctx: &BinaryContext) -> Vec<&'static str> {
     let Ok((lo, hi)) = model_id_search_range(ctx) else {
         return Vec::new();
@@ -2528,6 +2647,11 @@ fn available_model_ids(ctx: &BinaryContext) -> Vec<&'static str> {
                     found[k] = true;
                 }
             }
+        }
+    }
+    if (0..TIERS.len()).all(|ti| tier_slot(ctx, ti).is_ok()) {
+        for (k, id) in KNOWN_MODEL_IDS.iter().enumerate() {
+            found[k] |= SERVER_ONLY_MODEL_IDS.contains(id);
         }
     }
     KNOWN_MODEL_IDS.iter().zip(found).filter_map(|(id, ok)| ok.then_some(*id)).collect()
@@ -2687,8 +2811,8 @@ fn tier_site_found(ctx: &BinaryContext, tier: u8) -> bool {
     }
 }
 
-/// 이미 티어 고정 패치가 돼 있으면 고정된 모델 ID
-fn detect_patched_tier(ctx: &BinaryContext, ti: usize) -> Option<String> {
+/// 이미 티어 고정 패치가 돼 있으면 그 분기가 가리키는 모델 ID 문자열 (파일 위치, 길이)
+fn patched_tier_str(ctx: &BinaryContext, ti: usize) -> Option<(usize, usize)> {
     let tier = TIERS[ti].tier;
     let (str_va, len) = match ctx.arch {
         Arch::X86_64 => {
@@ -2706,14 +2830,19 @@ fn detect_patched_tier(ctx: &BinaryContext, ti: usize) -> Option<String> {
             (page + a64::add_imm12(word(ctx.data, body + 4)), a64::imm16(word(ctx.data, body + 8)) as usize)
         }
     };
-    let str_off = ctx.va_to_off(str_va)?;
-    std::str::from_utf8(ctx.data.get(str_off..str_off + len)?).ok().map(str::to_string)
+    Some((ctx.va_to_off(str_va)?, len))
+}
+
+/// 이미 티어 고정 패치가 돼 있으면 고정된 모델 ID
+fn detect_patched_tier(ctx: &BinaryContext, ti: usize) -> Option<String> {
+    let (off, len) = patched_tier_str(ctx, ti)?;
+    std::str::from_utf8(ctx.data.get(off..off + len)?).ok().map(str::to_string)
 }
 
 fn resolve_tier(ctx: &BinaryContext, ti: usize) -> Result<Vec<ByteEdit>, String> {
     let spec = &TIERS[ti];
     let model = &ctx.tier_models[ti];
-    let model_off = find_model_id_offset(ctx, model)?;
+    let (model_off, model_edit) = place_model_id(ctx, ti, model)?;
     let model_va = ctx.off_to_va(model_off).ok_or("모델 ID 문자열 가상주소 변환 실패")?;
     match ctx.arch {
         Arch::X86_64 => {
@@ -2726,13 +2855,13 @@ fn resolve_tier(ctx: &BinaryContext, ti: usize) -> Result<Vec<ByteEdit>, String>
             code.extend_from_slice(&(model.len() as u32).to_le_bytes());
             code.extend_from_slice(&[0x31, 0xc9, 0x31, 0xff, 0xc9, 0xc3]); // error = nil; leave; ret
             code.resize(len, 0xcc);
-            Ok(vec![ByteEdit { offset: site, payload: code }])
+            Ok(std::iter::once(ByteEdit { offset: site, payload: code }).chain(model_edit).collect())
         }
         Arch::Arm64 => {
             let (body, tail, _) = find_tier_site_a64(ctx, spec.tier)?;
             let pc = ctx.off_to_va(body).ok_or("ADRP 명령어 가상주소 변환 실패")?;
             let tail_va = ctx.off_to_va(tail).ok_or("반환 꼬리 가상주소 변환 실패")?;
-            Ok(vec![ByteEdit {
+            let branch = ByteEdit {
                 offset: body,
                 payload: words(&[
                     a64::adrp(0, pc, model_va)?,
@@ -2740,7 +2869,8 @@ fn resolve_tier(ctx: &BinaryContext, ti: usize) -> Result<Vec<ByteEdit>, String>
                     a64::movz(1, model.len() as u32),
                     a64::b(pc + 12, tail_va)?,
                 ]),
-            }])
+            };
+            Ok(std::iter::once(branch).chain(model_edit).collect())
         }
     }
 }
@@ -4850,7 +4980,9 @@ fn validate_code_theme(ctx: &BinaryContext, raw: &str) -> Result<String, String>
 
 fn validate_model_id(ctx: &BinaryContext, raw: &str) -> Result<String, String> {
     let model = parse_model_id(raw)?;
-    find_model_id_offset(ctx, &model)?;
+    for ti in 0..TIERS.len() {
+        place_model_id(ctx, ti, &model)?;
+    }
     Ok(model)
 }
 
@@ -6557,6 +6689,75 @@ mod tests {
     }
 
     #[test]
+    fn x86_server_only_models_are_written_into_function_padding() {
+        let branch = |tier: u8, field: u8| -> Vec<u8> {
+            let mut v = vec![0x83, 0xfb, tier, 0x75, 0x2b, 0x48, 0x85, 0xc0, 0x74, 0x0a];
+            v.extend([0x48, 0x8b, 0x50, field, 0x48, 0x8b, 0x70, field + 8]);
+            v.extend([0xeb, 0x04, 0x31, 0xf6, 0x31, 0xd2, 0x48, 0x85, 0xf6, 0x74, 0x4a]);
+            v.extend([0x48, 0x8b, 0x02, 0x48, 0x8b, 0x5a, 0x08, 0x31, 0xc9, 0x31, 0xff, 0xc9, 0xc3]);
+            v
+        };
+        let code: Vec<u8> = [(2u8, 0x08u8), (3, 0x20), (4, 0x38)].iter().flat_map(|&(t, f)| branch(t, f)).collect();
+        let (fn_start, fn_end) = (1024usize, 1024 + code.len());
+        let mut original = vec![0x90u8; 4096];
+        original[fn_start..fn_end].copy_from_slice(&code);
+        for (s, e) in [(1000, 1024), (1250, 1280), (1509, 1536), (1800, 1824)] {
+            original[s..e].fill(0xcc); // 쓸 수 있는 자리 (가까운 순: 1000, 1250, 1509, 1800)
+        }
+        original[900..920].fill(0xcc); // 짧고 정렬도 안 맞음
+        original[1330..1354].fill(0xcc); // 길이는 되지만 함수 시작에 맞닿지 않음
+        original[1600..1664].fill(0xcc); // 32바이트 이상은 banner 등의 몫
+        let strings = b"gemini-4-carbon-highgemini-4-neon-mediumgemini-4-hydrogen-low";
+        original[3000..3000 + strings.len()].copy_from_slice(strings); // 코드 섹션 밖 (.rodata)
+        let ctx_of = |buf: &'static [u8], models: [&str; 3]| {
+            let mut ctx = tier_ctx(buf, fn_start, fn_end, models);
+            ctx.text_section = Some((0, 2048));
+            ctx
+        };
+        let pin = |buf: &[u8], models: [&str; 3]| -> Vec<u8> {
+            let ctx = ctx_of(buf.to_vec().leak(), models);
+            let edits: Vec<ByteEdit> = (0..3).flat_map(|ti| resolve_tier(&ctx, ti).unwrap()).collect();
+            let mut out = buf.to_vec();
+            apply(&mut out, edits);
+            out
+        };
+        let slots = |buf: &[u8]| [0, 1, 2].map(|ti| injected_tier_str(&ctx_of(buf.to_vec().leak(), TIERS.map(|t| t.default_model)), ti).map(|(o, _)| o));
+        let query = |buf: &[u8]| tier_query_line(&ctx_of(buf.to_vec().leak(), TIERS.map(|t| t.default_model)));
+
+        assert!(SERVER_ONLY_MODEL_IDS.iter().all(|m| m.len() <= TIER_SLOT_LEN && KNOWN_MODEL_IDS.contains(m)));
+        let ctx = ctx_of(original.clone().leak(), TIERS.map(|t| t.default_model));
+        assert_eq!(free_tier_slots_x86(&ctx), Ok(vec![1000, 1250, 1509, 1800]));
+        assert_eq!(available_model_ids(&ctx)[1..5], *SERVER_ONLY_MODEL_IDS);
+
+        // 세 티어에 같은 모델을 골라도 자리를 따로 쓴다 (한 티어를 바꿔도 다른 티어가 그대로이도록)
+        let same = pin(&original, ["gemini-helium-high"; 3]);
+        assert_eq!(slots(&same), [Some(1000), Some(1250), Some(1509)]);
+        assert_eq!(query(&same), "pro=gemini-helium-high,flash=gemini-helium-high,flash_lite=gemini-helium-high");
+        assert_eq!(pin(&same, ["gemini-helium-high"; 3]), same);
+
+        // 길이가 다른 모델로 바꾸면 같은 자리에 쓰고 남는 꼬리는 0xcc 로 되돌린다
+        let mixed = pin(&pin(&original, ["gemini-helium-medium"; 3]), ["gemini-helium-low", "gemini-4-neon-medium", "gemini-helium-high"]);
+        assert_eq!(slots(&mixed), [Some(1000), None, Some(1509)]);
+        assert_eq!(&mixed[1000..1024], b"gemini-helium-low\xcc\xcc\xcc\xcc\xcc\xcc\xcc");
+        assert!(mixed[1250..1280].iter().all(|&b| b == 0xcc));
+        assert_eq!(query(&mixed), "pro=gemini-helium-low,flash=gemini-4-neon-medium,flash_lite=gemini-helium-high");
+
+        // 원래 있던 모델로 되돌리면 처음부터 그 모델로 패치한 것과 같다
+        let defaults = TIERS.map(|t| t.default_model);
+        assert_eq!(pin(&mixed, defaults), pin(&original, defaults));
+
+        // 확인하지 않은 ID(오타)는 써 넣지 않고, 빈 자리가 없으면 알린다
+        assert!(validate_model_id(&ctx, "gemini-helium-high").is_ok());
+        assert!(validate_model_id(&ctx, "gemini-helum-high").is_err());
+        let mut full = original.clone();
+        full[1000..1024].fill(0x90);
+        full[1250..1280].fill(0x90);
+        let ctx = ctx_of(full.leak(), ["gemini-helium-high"; 3]);
+        assert!(resolve_tier(&ctx, 2).unwrap_err().contains("여유 공간"));
+        assert!(!available_model_ids(&ctx).contains(&"gemini-helium-high"));
+    }
+
+    #[test]
     fn model_id_parser_validates_ids() {
         assert_eq!(parse_model_id(" Gemini-4-Carbon-High "), Ok("gemini-4-carbon-high".to_string()));
         assert_eq!(parse_model_id("gemini-3.8-flash-high"), Ok("gemini-3.8-flash-high".to_string()));
@@ -7552,6 +7753,40 @@ mod tests {
         let a64 = a64_ctx(&buf, &funcs, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME);
         assert_eq!(detect_patched_tier(&a64, 0).as_deref(), Some("gemini-4-carbon-low"));
         assert_eq!(detect_patched_tier(&a64, 2).as_deref(), Some("gemini-4-neon-medium"));
+
+        // 바이너리에 없는 Helium: macOS 는 __TEXT 끝 공용 동굴 뒤에 써 넣고, Linux ARM64 는 자리가 없다고 알린다
+        let mut base = original.clone();
+        base[0..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+        base[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds
+        base[32..36].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        base[36..40].copy_from_slice(&152u32.to_le_bytes());
+        base[40..47].copy_from_slice(b"__TEXT\0");
+        base[80..88].copy_from_slice(&0x3000u64.to_le_bytes()); // filesize
+        base[96..100].copy_from_slice(&1u32.to_le_bytes()); // nsects
+        base[144..152].copy_from_slice(&0xf00u64.to_le_bytes()); // 섹션 크기 (0x100..0x1000 → 동굴 0x1000)
+        base[152..156].copy_from_slice(&0x100u32.to_le_bytes());
+        let pin = |buf: &[u8], format: Format, models: [&str; 3]| -> Result<Vec<u8>, String> {
+            let mut ctx = a64_ctx(buf, &funcs, DEFAULT_COMPACT_TOKENS, DEFAULT_CODE_THEME);
+            ctx.format = format;
+            ctx.segments = vec![(0, 0, 0x3000)];
+            ctx.tier_models = models.map(str::to_string);
+            let mut out = buf.to_vec();
+            for ti in 0..3 {
+                apply(&mut out, resolve_tier(&ctx, ti)?);
+            }
+            Ok(out)
+        };
+        let helium = ["gemini-helium-medium", "gemini-helium-low", "gemini-helium-low"];
+        let pinned = pin(&base, Format::MachO64, helium).unwrap();
+        for (ti, m) in helium.iter().enumerate() {
+            let slot = 0x1000 + CAVE_MIN + ti * TIER_SLOT_LEN;
+            assert_eq!(&pinned[slot..slot + m.len()], m.as_bytes());
+            assert_eq!(detect_patched_tier(&a64_ctx(&pinned, &funcs, 0, "vs"), ti).as_deref(), Some(*m));
+        }
+        assert_eq!(pin(&pinned, Format::MachO64, helium).unwrap(), pinned);
+        assert_eq!(pin(&pinned, Format::MachO64, defaults).unwrap(), pin(&base, Format::MachO64, defaults).unwrap());
+        assert!(pin(&base, Format::Elf64, helium).unwrap_err().contains("Linux ARM64"));
+        assert!(pin(&base, Format::Elf64, defaults).is_ok());
     }
 
     #[test]
@@ -7966,13 +8201,10 @@ mod tests {
             return;
         };
         let base = home.join(".local/share/mise/installs/agy");
-        for ver in [
-            "1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14", "1.5.23", "1.5.25", "1.5.27",
-            "1.5.28", "1.5.30", "1.5.31",
-        ] {
+        let check = |ver: &str| {
             let orig_path = base.join(ver).join("antigravity.orig");
             if !orig_path.exists() {
-                continue;
+                return;
             }
             let mmap = MmapFile::open(&orig_path).unwrap_or_else(|e| panic!("{ver} 열기 실패: {e}"));
             let mut buf = mmap.as_slice().to_vec();
@@ -8090,7 +8322,54 @@ mod tests {
                 apply(&mut buf, all_re_edits);
             }
             assert_eq!(buf, once, "{ver} 전체 패치 재적용 결과가 1회차와 바이트 단위로 같아야 함");
-        }
+
+            // 3) 바이너리에 없는 Helium 을 세 티어에 써 넣고, 원래 있던 모델로 되돌리면 흔적이 남지 않는지
+            let helium = ["gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"].map(str::to_string);
+            let repin = |buf: &mut Vec<u8>, models: &[String; 3]| {
+                let mut ctx = BinaryContext::parse(buf).unwrap();
+                ctx.tier_models = models.clone();
+                let edits: Vec<ByteEdit> = (0..3)
+                    .flat_map(|ti| resolve_tier(&ctx, ti).unwrap_or_else(|e| panic!("{ver} 티어 {ti} {}: {e}", models[ti])))
+                    .collect();
+                apply(buf, edits);
+            };
+            let native = {
+                let ctx = BinaryContext::parse(&buf).unwrap();
+                assert!(SERVER_ONLY_MODEL_IDS.iter().all(|m| available_model_ids(&ctx).contains(m)), "{ver} Helium 후보 누락");
+                [0, 1, 2].map(|ti| detect_patched_tier(&ctx, ti))
+            };
+            repin(&mut buf, &helium);
+            {
+                let ctx = BinaryContext::parse(&buf).unwrap();
+                assert_eq!([0, 1, 2].map(|ti| detect_patched_tier(&ctx, ti).unwrap()), helium, "{ver}");
+                let slots = [0, 1, 2].map(|ti| injected_tier_str(&ctx, ti).expect("써 넣은 자리").0);
+                for (ti, &s) in slots.iter().enumerate() {
+                    assert!(once[s..s + TIER_SLOT_LEN].iter().all(|&b| b == 0xcc), "{ver} 티어 {ti}: 빈 자리가 아님");
+                }
+            }
+            let pinned = buf.clone();
+            repin(&mut buf, &helium);
+            assert!(buf == pinned, "{ver} Helium 재패치 결과가 달라짐");
+            if let [Some(a), Some(b), Some(c)] = native {
+                repin(&mut buf, &[a, b, c]);
+                assert!(buf == once, "{ver} 원래 있던 모델로 되돌린 결과가 달라짐");
+            }
+        };
+        // 버전마다 수백 MB 를 읽으므로 한 번에 4개씩만 나란히 돈다
+        const VERSIONS: [&str; 14] = [
+            "1.5.7", "1.5.9", "1.5.10", "1.5.12", "1.5.13", "1.5.14", "1.5.23", "1.5.25", "1.5.27", "1.5.28", "1.5.30",
+            "1.5.31", "1.5.32", "1.6.0",
+        ];
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some(ver) = VERSIONS.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        check(ver);
+                    }
+                });
+            }
+        });
     }
 
     #[test]

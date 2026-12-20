@@ -509,6 +509,9 @@ agy-cli-patch --preset --compact 180k
 <span class="c"># 서브에이전트 티어 고정: pro→carbon, flash→neon, flash_lite→hydrogen (x86_64)</span>
 agy-cli-patch -p all,pro-tier,flash-tier,flash-lite-tier -o agy-batch
 
+<span class="c"># 티어를 Helium 으로 고정 (Linux ARM64 제외)</span>
+agy-cli-patch -p all --flash-tier gemini-helium-medium --flash-lite-tier gemini-helium-low -o agy-batch
+
 <span class="c"># 마크다운 패치 2종만 적용해 agy-md 생성</span>
 agy-cli-patch -p cjk-bold,tilde-strike -o agy-md</pre></div>
   <p class="note">설치 출력은 Linux x86_64에서 실제로 찍힌 줄이며 홈 경로만 예시로 바꿨습니다. 전체 옵션은 <a href="https://github.com/KyongSik-Yoon/agy-cli-patch#사용법">README의 사용법</a>을 보세요.</p>
@@ -951,9 +954,11 @@ part('wizard', function(){
   ];
   var N = P.length, B = 1, ND = 0, TI = 4, CI = 6;
   var THEME_PRESETS = ['vs', 'solarized-light', 'bw', 'github', 'catppuccin-latte', 'xcode'];
-  // KNOWN_MODEL_IDS 중 agy 1.5.7 실행 세그먼트에 문자열로 들어 있는 모델 ID (순서 유지). -/+ 순환 후보이자,
-  // pro-tier 가 가리킬 수 있는 문자열이라 여기 없는 ID 는 거부된다.
-  var MODEL_IDS = ['gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low', 'gemini-4-argon-high', 'gemini-4-argon-medium', 'gemini-4-argon-low', 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium', 'claude-sonnet-5-5-low', 'gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low'];
+  // KNOWN_MODEL_IDS 중 agy 1.5.7 에 쓸 수 있는 모델 ID (순서 유지): 실행 세그먼트에 문자열로 들어 있는 것과,
+  // 패치가 써 넣는 Helium(SERVER_ONLY_MODEL_IDS). -/+ 순환 후보이고, 여기 없는 ID 는 거부된다.
+  var MODEL_IDS = ['gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low', 'gemini-helium-xhigh', 'gemini-helium-high', 'gemini-helium-medium', 'gemini-helium-low', 'gemini-4-argon-high', 'gemini-4-argon-medium', 'gemini-4-argon-low', 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium', 'claude-sonnet-5-5-low', 'gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-low'];
+  // Helium 을 고르면 티어마다 ID 를 써 넣는 자리가 하나씩 더 바뀐다 (1.5.7 Linux x86_64 에서 잰 값)
+  var HELIUM_SLOT = {'pro-tier': '0x8939e85', 'flash-tier': '0x8939d28', 'flash-lite-tier': '0x893a087'};
   var MODEL_ID_EXAMPLES = 'gemini-4-carbon-high, gemini-4-neon-medium, gemini-4-hydrogen-low';
   function checkModel(raw){
     var v = String(raw || '').trim().toLowerCase();
@@ -1197,7 +1202,8 @@ part('wizard', function(){
     L.push(['', '']); L.push(['g', '[+] 패치 적용 내역 (Elf64 / X86_64) -> ' + dst]);
     ch.forEach(function(p){
       var extra = p.id === 'compact' ? ' [' + fmtTok(W.tokens) + ' = ' + W.tokens + ' tokens]' : (p.id === 'code-theme' ? ' [theme = ' + W.tx[0].v + ']' : (txAt(P.indexOf(p)) > 0 ? ' [model = ' + W.tx[txAt(P.indexOf(p))].v + ']' : ''));
-      L.push(['', '    - [' + p.id + '] ' + p.t + extra + ' (' + p.off + ')']);
+      var slot = extra.indexOf('gemini-helium-') >= 0 ? ', ' + HELIUM_SLOT[p.id] : '';
+      L.push(['', '    - [' + p.id + '] ' + p.t + extra + ' (' + p.off + slot + ')']);
     });
     if (inpl) L.push(['g', '[+] 기본 agy 바이너리에 패치 적용 완료: ' + dst]);
     else L.push(['g', '[+] 심볼릭 링크 연결 완료: ' + pl.alink + ' -> ' + dst]);
